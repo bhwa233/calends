@@ -2249,11 +2249,13 @@ export function refundsOf(c: Charge, asOf = '9999-12-31'): Payment[] {
   const sameCcy = (x: Payment) => x.kind === 'refund' && x.date <= asOf && (x.currency ?? c.sub.currency) === c.currency;
   if (c.sub.cycle.unit === 'lifetime') return (c.sub.payments ?? []).filter((x) => sameCcy(x) && x.date >= c.date);
   if (isPostpaid(c.sub)) {
-    const nextBill =
-      addDays(c.date, 1) <= asOf
-        ? chargesBetween(c.sub, addDays(c.date, 1), asOf, asOf).find((x) => !x.kind && x.amount > 0 && x.sub.start === c.sub.start)?.date
-        : undefined;
-    return (c.sub.payments ?? []).filter((x) => sameCcy(x) && x.date >= c.date && (!nextBill || x.date < nextBill));
+    const refunds = (c.sub.payments ?? []).filter((x) => sameCcy(x) && x.date >= c.date);
+    if (!refunds.length) return [];
+    // 最晚一笔退款之后的账单不影响归属；仍按 asOf 判断账单是否已发生。
+    const lastRefund = refunds.reduce((latest, x) => (x.date > latest ? x.date : latest), c.date);
+    if (lastRefund === c.date) return refunds;
+    const nextBill = chargesBetween(c.sub, addDays(c.date, 1), lastRefund, asOf).find((x) => !x.kind && x.amount > 0 && x.sub.start === c.sub.start)?.date;
+    return nextBill ? refunds.filter((x) => x.date < nextBill) : refunds;
   }
   const p = chargeServicePeriod(c.sub, c.date, c.serviceDate);
   const from = c.date < p.from && p.from <= c.sub.start ? c.date : p.from;

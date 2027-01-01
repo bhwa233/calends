@@ -949,6 +949,11 @@ test('refundsOf / chargeRefunds 支持 asOf 截止、停用后晚到退款与后
   };
   const sepBill = chargesBetween(postpaid, '2026-08-01', '2026-10-31', '2026-10-31').find((c) => !c.kind && c.date === '2026-09-01')!;
   const octBill = chargesBetween(postpaid, '2026-08-01', '2026-10-31', '2026-10-31').find((c) => !c.kind && c.date === '2026-10-01')!;
+  const boundary = { date: '2026-10-01', amount: -5, kind: 'refund' as const };
+  const payments = [...postpaid.payments!.filter((x) => x.kind !== 'refund'), boundary];
+  assert.deepEqual(refundsOf({ ...sepBill, sub: { ...sepBill.sub, payments } }), [], '下一账单当天的退款不归上期');
+  assert.deepEqual(refundsOf({ ...octBill, sub: { ...octBill.sub, payments } }), [boundary], '同日退款归本期');
+  assert.deepEqual(refundsOf(sepBill, '2026-09-09'), [], '尚无可见退款');
   assert.deepEqual(
     refundsOf(sepBill, '2026-10-31').map((r) => r.amount),
     [-20],
