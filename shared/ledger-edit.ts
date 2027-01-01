@@ -3,7 +3,17 @@ import { CURRENCY_CODE, newShapeError } from './billing.ts';
 // Ledger references and non-secret settings. Pure functions; no storage or platform APIs.
 import { categoryList, cleanCategories, renameInSubs, type Category } from './categories.ts';
 import { mergePeople, refsFor, syncPerson } from './people.ts';
-import { channelsOf, DEFAULT_SETTINGS, type AppState, type Payment, type PaymentMethod, type Person, type Settings, type Subscription } from './types.ts';
+import {
+  channelsOf,
+  DEFAULT_SETTINGS,
+  type AppState,
+  type MethodKind,
+  type Payment,
+  type PaymentMethod,
+  type Person,
+  type Settings,
+  type Subscription,
+} from './types.ts';
 import { PREF_KEYS, mergePrefs } from './prefs.ts';
 import { isLocale, t } from './i18n.ts';
 import { clearable, objectSchema, textSchema, daySchema, nullable } from './tool-schema.ts';
@@ -11,13 +21,35 @@ import { PUBLIC_TITLE_MAX, validPublicAvatar, validPublicPage } from './public-l
 
 const START_PAGE_PATHS = ['overview', 'list', 'calendar', 'report', 'wallet', 'family', 'behalf', 'assistant', 'connect'];
 
+/** 只有商家余额与礼品卡可启用虚拟点数计价；银行卡、商店账户、支付宝/微信、话费、其他等不提供虚拟点数。 */
+export const POINTS_KINDS: readonly MethodKind[] = ['prepaid', 'giftcard'];
+
 export const METHOD_FIELDS = objectSchema({
   name: textSchema,
   kind: {
     type: 'string',
     enum: ['debit', 'credit', 'alipay', 'wechat', 'paypal', 'appstore', 'googleplay', 'giftcard', 'prepaid', 'phone', 'crypto', 'other'],
+    description:
+      'Use "crypto" for prepaid bank-network cards (virtual prepaid Visa/Mastercard cards and crypto U-cards that carry a funded balance, network and last4), and "prepaid" for non-card store/merchant balances.',
   },
-  currency: textSchema,
+  currency: {
+    ...textSchema,
+    description:
+      'The card or wallet\'s own settlement/balance currency (ISO 4217, e.g. "USD" for a US-dollar card or U-card, independent of the ledger base currency).',
+  },
+  fallbackMethodId: nullable(textSchema),
+  fee: nullable(
+    objectSchema({
+      percent: { type: 'number', minimum: 0, maximum: 100, description: 'Fee percentage points (e.g. 2.5 for 2.5%).' },
+      fixed: { type: 'number', minimum: 0, description: 'Fixed per-charge fee amount in fee.currency (defaults to the card currency).' },
+      currency: textSchema,
+      foreignOnly: { type: 'boolean', description: 'True when charges in the card currency have no fee and only other currencies pay the fee.' },
+    }),
+  ),
+  points: nullable({
+    ...objectSchema({ unit: textSchema, rate: { type: 'number', minimum: 0 } }, ['unit', 'rate']),
+    description: 'Optional single-balance virtual points denomination ({unit, rate}, units per wallet currency). Allowed only for prepaid or giftcard wallets.',
+  }),
   balance: nullable({ type: 'number' }),
   balanceAsOf: nullable(daySchema),
   balanceExpires: nullable(daySchema),
@@ -100,6 +132,7 @@ export function methodReferences(st: AppState, id: string) {
         (p.payments ?? []).filter((x) => usesMethod(x, id)).map((x) => ({ subscription: s.id, name: s.name, kind: 'payment', date: x.date })),
       ),
     ]),
+    ...st.methods.filter((m) => m.fallbackMethodId === id).map((m) => ({ kind: 'fallback', method: m.id, name: m.name })),
     ...(st.settings.defaultMethodId === id ? [{ kind: 'default_method' }] : []),
   ];
 }
@@ -142,7 +175,18 @@ export function deleteMethodData(st: AppState, id: string, into?: string | null)
       payments: move(s.payments),
       phases: s.phases?.map((p) => ({ ...p, methodId: p.methodId === id ? target : p.methodId, payments: move(p.payments) })),
     }));
-  return { references, subscriptions, settings: st.settings.defaultMethodId === id ? { ...st.settings, defaultMethodId: target } : st.settings };
+  const methods = st.methods
+    .filter((m) => m.fallbackMethodId === id)
+    .map((m) => {
+      const next = { ...m };
+      if (!target || target === m.id) delete next.fallbackMethodId;
+      else {
+        if (st.methods.find((x) => x.id === target)?.fallbackMethodId) throw new Error(t('mcp.error.invalidTarget'));
+        next.fallbackMethodId = target;
+      }
+      return next;
+    });
+  return { references, subscriptions, methods, settings: st.settings.defaultMethodId === id ? { ...st.settings, defaultMethodId: target } : st.settings };
 }
 /** 删除订阅时一并去掉它在公开页隐藏列表里的 id（网页删订阅与 MCP delete_subscription 共用） */
 export function deleteSubscriptionSettings(settings: Settings, id: string): Settings {
@@ -214,9 +258,46 @@ export function personEdit(st: AppState, person: Person, deleting: boolean, into
 export function validateCurrency(st: Pick<AppState, 'fx'>, code: string): void {
   if (!CURRENCY_CODE.test(code) || !(st.fx.rates[code] > 0)) throw new Error(t('mcp.error.unsupportedCurrency', { code }));
 }
-export function validateMethod(st: Pick<AppState, 'fx'>, m: PaymentMethod): void {
+export function validateMethod(st: Pick<AppState, 'fx' | 'methods'>, m: PaymentMethod): void {
   if (!m.name?.trim()) throw new Error(t('mcp.error.invalidInput', { field: 'name' }));
   validateCurrency(st, m.currency);
+  validateMethodOptions(st, m);
+}
+
+// Restoring a backup also checks the whole graph without revalidating legacy card currencies.
+export function validateMethodOptions(st: Pick<AppState, 'fx' | 'methods'>, m: PaymentMethod): void {
+  if (m.fallbackMethodId !== undefined) {
+    const target = st.methods.find((x) => x.id === m.fallbackMethodId);
+    if (!target || target.id === m.id || target.fallbackMethodId || st.methods.some((x) => x.fallbackMethodId === m.id))
+      throw new Error(t('mcp.error.invalidTarget'));
+  }
+  const { fee, points } = m;
+  if (fee !== undefined) {
+    if (
+      !fee ||
+      typeof fee !== 'object' ||
+      Array.isArray(fee) ||
+      (fee.percent !== undefined && (!Number.isFinite(fee.percent) || fee.percent < 0 || fee.percent > 100)) ||
+      (fee.fixed !== undefined && (!Number.isFinite(fee.fixed) || fee.fixed < 0)) ||
+      (fee.foreignOnly !== undefined && typeof fee.foreignOnly !== 'boolean') ||
+      (fee.currency !== undefined && typeof fee.currency !== 'string')
+    )
+      throw new Error(t('mcp.error.invalidInput', { field: 'fee' }));
+    if (fee.currency !== undefined) validateCurrency(st, fee.currency);
+    if (!fee.percent && !fee.fixed && Object.keys(fee).every((k) => ['percent', 'fixed', 'currency', 'foreignOnly'].includes(k))) delete m.fee;
+  }
+  if (points !== undefined) {
+    if (
+      !points ||
+      typeof points.unit !== 'string' ||
+      !points.unit.trim() ||
+      points.unit.trim().length > 16 ||
+      !Number.isFinite(points.rate) ||
+      points.rate <= 0
+    )
+      throw new Error(t('mcp.error.invalidInput', { field: 'points' }));
+    m.points = { ...points, unit: points.unit.trim() };
+  }
 }
 export function safeSettings(st: AppState) {
   return {

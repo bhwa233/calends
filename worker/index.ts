@@ -30,7 +30,17 @@ import {
   type Subscription,
 } from '../shared/types.ts';
 import { mergePeople, personColor, refsFor, syncPerson } from '../shared/people.ts';
-import { checkSettings, deleteMethodData, deleteSubscriptionSettings, methodReferences, pruneSettingsRefs, validateMethod } from '../shared/ledger-edit.ts';
+import { objectSchema, validateToolInput } from '../shared/tool-schema.ts';
+import {
+  applyFields,
+  METHOD_FIELDS,
+  checkSettings,
+  deleteMethodData,
+  deleteSubscriptionSettings,
+  methodReferences,
+  pruneSettingsRefs,
+  validateMethod,
+} from '../shared/ledger-edit.ts';
 import {
   DEFAULT_MAX_SESSIONS,
   authStatus,
@@ -66,6 +76,7 @@ import {
   getKv,
   getPeople,
   getRev,
+  mutate,
   getSettings,
   loadState,
   loadMethods,
@@ -83,8 +94,20 @@ import type { Revision } from './store.ts';
 import { mergePrefs, type Prefs } from '../shared/prefs.ts';
 import { cleanCategories, renameInSubs } from '../shared/categories.ts';
 import { createToken, listTokens, mcp, revokeToken } from './ai/mcp.ts';
+import { liftMethodCascade } from '../shared/ledger-kernel.ts';
+import { unboundMethodsBetween, contentHash, parseCapabilities, parseRejectReason, SERVER_CAPABILITIES } from '../shared/sync-check.ts';
+import {
+  hasUnsupportedFields,
+  liftWrite,
+  ledgerHasUnsupportedFields,
+  liftMergeWrite,
+  inspectLedgerRequirements,
+  checkWholeLedgerCapability,
+} from '../shared/sync-projection.ts';
+import { BatchStore, batchReadStmts } from './sync-store.ts';
+import { privateSettingsArg, SyncExec, type SyncOp } from './sync-ops.ts';
+import { syncEnabled } from './sync-mode.ts';
 import { syncHandler } from './sync.ts';
-import { privateSettingsArg } from './sync-ops.ts';
 import { dockerLiveHub, type LiveNotifyOptions } from './live.ts';
 import type { LiveCapability, LiveHead } from '../shared/live-protocol.ts';
 import { authenticateSync, createSyncToken, listSyncTokens, revokeSyncToken, syncTokenView } from './sync-auth.ts';
@@ -116,7 +139,7 @@ import {
 } from './autobackup.ts';
 import { countServer, countUsage, reportTelemetry, saveTelemetry, viewTelemetry } from './telemetry.ts';
 import { cleanCounts } from '../shared/telemetry.ts';
-import { apply, applyErrorStatus, chat, clearChats, listChats, saveChat, saveConfig, testConfig, viewConfig } from './ai/assistant.ts';
+import { apply, applyErrorStatus, chat, clearChats, deleteChat, listChats, saveChat, saveConfig, testConfig, viewConfig } from './ai/assistant.ts';
 import { PRIMARY_SKILL_URI, renderStandaloneSkillMd } from './ai/mcp-skills.ts';
 import { requestLocale, settingsLocale, applyLocale, withLocaleScope } from './i18n.ts';
 import { WriteConflict, withWriteGuard } from './write-guard.ts';
@@ -156,7 +179,7 @@ const json = (data: unknown, status = 200, rev?: number | Revision) =>
     headers: {
       'cache-control': 'no-store',
       ...(rev === undefined ? {} : { 'x-calends-rev': String(typeof rev === 'number' ? rev : rev.rev) }),
-      ...(typeof rev === 'object' ? { 'x-calends-rev-from': String(rev.from) } : {}),
+      ...(typeof rev === 'object' && !rev.refresh ? { 'x-calends-rev-from': String(rev.from) } : {}),
     },
   });
 const bad = (msg: string, status = 400) => json({ error: msg }, status);
@@ -196,14 +219,40 @@ function cleanPerson(raw: Partial<Person>, id: string): Person | undefined {
   };
 }
 
+const methodPatchSchema = objectSchema(
+  Object.fromEntries(
+    [
+      'order',
+      'name',
+      'color',
+      'region',
+      'notes',
+      'lowRunwayDays',
+      'cashback',
+      'brand',
+      'logo',
+      'logoWide',
+      'bank',
+      'network',
+      'phone',
+      'url',
+      'last4',
+      'balanceExpires',
+      'fallbackMethodId',
+      'fee',
+      'points',
+    ].map((field) => [field, METHOD_FIELDS.properties![field]]),
+  ),
+);
+
 /**
  * 写入一张支付方式前的校验：与 MCP update_payment_method 同一个 validateMethod（名称、币种要有汇率）。
  * 只拦本次新引入的币种：已存记录的原币种即使汇率表里没有了也放行，免得旧卡改个备注都存不了。
  */
-function methodError(fx: FxTable, previous: PaymentMethod | undefined, pm: PaymentMethod): string | undefined {
+function methodError(fx: FxTable, methods: PaymentMethod[], previous: PaymentMethod | undefined, pm: PaymentMethod): string | undefined {
   if (!pm || typeof pm !== 'object' || typeof pm.id !== 'string' || !pm.id) return t('server.invalidMethod');
   try {
-    validateMethod({ fx: previous && previous.currency === pm.currency ? { ...fx, rates: { ...fx.rates, [pm.currency]: 1 } } : fx }, pm);
+    validateMethod({ methods, fx: previous && previous.currency === pm.currency ? { ...fx, rates: { ...fx.rates, [pm.currency]: 1 } } : fx }, pm);
   } catch (e) {
     return e instanceof Error ? e.message : t('server.invalidMethod');
   }
@@ -404,7 +453,9 @@ async function api(req: Request, env: Env, path: string): Promise<Response> {
   if (path === '/api/rev' && method === 'GET') return json({ rev: await getRev(env) });
   if (path === '/api/state' && method === 'GET') return json(await loadState(env));
   if (method !== 'GET' && !dev && !sameOrigin(req)) return bad('forbidden', 403);
-  if (method === 'GET' || UNGUARDED.has(path)) return routes(req, env, path);
+  // The provider call must run once. saveFxChanges retries only the local write.
+  const pluginFx = method === 'POST' && /^\/api\/plugins\/[^/]+\/fx\/sync$/.test(path);
+  if (method === 'GET' || UNGUARDED.has(path) || pluginFx) return routes(req, env, path);
   // 读改写守卫（write-guard.ts）：别处抢先写入时整段重读重算一次，仍冲突返回 409
   const spare = req.clone() as Request;
   try {
@@ -438,6 +489,9 @@ async function withEntityConflict(fn: () => Promise<Response>): Promise<Response
     throw e;
   }
 }
+
+const webProjection = { view: 'ledger.v1', capabilities: SERVER_CAPABILITIES } as const;
+const lossy = () => json({ error: 'ledger_requires_newer_client', code: 'invalid', reason: 'lossy_write' }, 400);
 
 async function routes(req: Request, env: Env, path: string): Promise<Response> {
   const method = req.method;
@@ -660,15 +714,14 @@ async function routes(req: Request, env: Env, path: string): Promise<Response> {
       for (const raw of records) {
         const shapeError = perkError(raw) ?? resaleError(raw);
         if (shapeError) return bad(shapeError);
-        const prepared = prepareSubWrite(
-          workingSubs.find((s) => s.id === raw.id),
-          raw,
-          today,
-          { subscriptions: workingSubs, methods, fx },
-        );
+        const previous = workingSubs.find((s) => s.id === raw.id);
+        const prepared = prepareSubWrite(previous, raw, today, { subscriptions: workingSubs, methods, fx });
         if (prepared.error !== undefined) return bad(prepared.error);
-        preparedList.push(prepared.sub);
-        workingSubs = [...workingSubs.filter((s) => s.id !== raw.id), prepared.sub];
+        const lifted = liftWrite('sub/' + raw.id, previous, prepared.sub, webProjection);
+        if (!lifted.ok) return lossy();
+        const sub = lifted.doc as Subscription;
+        preparedList.push(sub);
+        workingSubs = [...workingSubs.filter((s) => s.id !== raw.id), sub];
       }
       const error = meterLinkError(subscriptions, workingSubs) ?? bundleLinkError(subscriptions, workingSubs);
       if (error) return bad(error);
@@ -707,7 +760,9 @@ async function routes(req: Request, env: Env, path: string): Promise<Response> {
         const today = todayIn((await getSettings(env)).timezone);
         const prepared = prepareSubWrite(previous, raw, today, { subscriptions, methods: await loadMethods(env), fx: await getFx(env) });
         if (prepared.error !== undefined) return bad(prepared.error);
-        const sub = prepared.sub;
+        const lifted = liftWrite('sub/' + raw.id, previous, prepared.sub, webProjection);
+        if (!lifted.ok) return lossy();
+        const sub = lifted.doc as Subscription;
         const extra = await pluginEntityStmts(env, sub.id, pluginEntities);
         if (extra instanceof Response) return extra;
         return withEntityConflict(async () => {
@@ -720,6 +775,8 @@ async function routes(req: Request, env: Env, path: string): Promise<Response> {
       const targetId = m[1];
       return withRevRetry(async () => {
         const { rev: expectedRev, subscriptions } = await loadSubsWithRev(env);
+        const target = subscriptions.find((x) => x.id === targetId);
+        if (target && !liftWrite('sub/' + targetId, target, null, webProjection).ok) return lossy();
         const remaining = subscriptions.filter((x) => x.id !== targetId);
         const linkError = meterLinkError(subscriptions, remaining) ?? bundleLinkError(subscriptions, remaining);
         if (linkError) return bad(linkError);
@@ -788,19 +845,61 @@ async function routes(req: Request, env: Env, path: string): Promise<Response> {
       });
     }
   }
+  const command = path.match(/^\/api\/methods\/([\w-]+)\/(top-up|calibrate)$/);
+  if (command && method === 'POST') {
+    const body = (await readJson(req)) as SyncOp;
+    if (!body?.args || !body.expect) return bad(t('server.invalidMethod'));
+    const target = 'method/' + command[1];
+    return withRevRetry(async () => {
+      const [mode, ...rows] = await env.DB.batch([env.DB.prepare("SELECT value FROM sync_meta WHERE key='mode'"), ...batchReadStmts(env)]);
+      const dormant = !syncEnabled((mode.results[0] as { value: string } | undefined)?.value);
+      const store = new BatchStore(rows);
+      const exec = new SyncExec(env, store, { view: 'ledger.v1', capabilities: SERVER_CAPABILITIES });
+      const result = await exec.run({
+        name: command[2] === 'top-up' ? 'top_up@1' : 'calibrate_balance@1',
+        target,
+        args: body.args,
+        expect: body.expect,
+        at: body.at,
+      });
+      if (!result.ok) {
+        const { reason } = parseRejectReason(result.detail);
+        const invalid = result.code === 'invalid';
+        return json({ error: t(invalid ? 'server.invalidMethod' : 'server.conflict'), code: result.code, reason }, invalid ? 400 : 409);
+      }
+      const rev = await mutate(env, store.commitStmts(env, { dormant }), store.initialRev() ?? undefined);
+      return json(exec.current(target) ?? null, 200, rev);
+    });
+  }
   m = path.match(/^\/api\/methods\/([\w-]+)$/);
   if (m) {
-    if (method === 'PUT') {
-      const pm = (await readJson(req)) as PaymentMethod;
-      if (pm?.id !== m[1] || !pm.name?.trim()) return bad(t('server.invalidMethod'));
-      const error = methodError(
-        await getFx(env),
-        (await loadMethods(env)).find((x) => x.id === pm.id),
-        pm,
-      );
-      if (error) return bad(error);
-      const rev = await upsert(env, 'methods', pm.id, pm);
-      return json(pm, 200, rev);
+    if (method === 'PUT' || method === 'PATCH') {
+      const id = m[1];
+      const patch = method === 'PATCH';
+      const body = (await readJson(req)) as Record<string, unknown>;
+      if (patch) {
+        try {
+          validateToolInput(methodPatchSchema, body);
+        } catch {
+          return bad(t('server.invalidMethod'));
+        }
+      } else if (body?.id !== id) return bad(t('server.invalidMethod'));
+      const ifMatch = req.headers.get('if-match');
+      return withRevRetry(async () => {
+        const expectedRev = await getRev(env);
+        const methods = await loadMethods(env);
+        const prev = methods.find((x) => x.id === id);
+        if (patch && !prev) return bad(t('server.invalidMethod'), 404);
+        if (!patch && ifMatch !== null && ifMatch.replace(/^(W\/)?"|"$/g, '') !== (prev ? await contentHash(prev) : '-'))
+          return json({ error: t('server.writeConflict'), code: 'write_conflict' }, 409);
+        const pm = patch ? applyFields(prev!, body) : (body as unknown as PaymentMethod);
+        const error = methodError(await getFx(env), methods, prev, pm);
+        if (error) return bad(error);
+        const lifted = liftWrite('method/' + id, prev, pm, webProjection);
+        if (!lifted.ok) return lossy();
+        const rev = await upsert(env, 'methods', id, lifted.doc, expectedRev);
+        return json(lifted.doc, 200, rev);
+      });
     }
     // 删卡：与 MCP update_payment_method action=delete 同一套引用处理（订阅、阶段、单笔、拆分来源、默认支付方式）。
     // ?into=<id> 迁到另一张卡，?clear=1 清空引用；有引用又没选时 409，返回引用数。
@@ -818,9 +917,10 @@ async function routes(req: Request, env: Env, path: string): Promise<Response> {
         } catch {
           return bad(t('server.invalidMethod'));
         }
-        const subscriptions = r.subscriptions;
-        const rev = await saveLedgerEdit(env, { settings: r.settings, subscriptions }, [targetId], [], expectedRev);
-        return json({ ok: true, settings: r.settings, subscriptions }, 200, rev);
+        const subscriptions = liftMethodCascade(st, targetId, r.subscriptions, webProjection);
+        if (!subscriptions) return lossy();
+        const rev = await saveLedgerEdit(env, { settings: r.settings, subscriptions, methods: r.methods }, [targetId], [], expectedRev);
+        return json({ ok: true, settings: r.settings, subscriptions, methods: r.methods }, 200, rev);
       });
     }
   }
@@ -921,9 +1021,17 @@ async function routes(req: Request, env: Env, path: string): Promise<Response> {
   }
   if (path === '/api/import' && method === 'POST') {
     // 只导入订阅与支付方式；设置走 PUT /api/settings 的校验，这里不再接受
-    const body = (await readJson(req)) as { subscriptions?: Subscription[]; methods?: PaymentMethod[]; mode?: 'merge' | 'replace' };
+    const body = (await readJson(req)) as { subscriptions?: Subscription[]; methods?: PaymentMethod[]; mode?: 'merge' | 'replace'; client?: unknown };
+    const hasExplicitClient = body.client !== undefined;
+    let client;
+    try {
+      client = body.client === undefined ? SERVER_CAPABILITIES : parseCapabilities(body.client);
+    } catch {
+      return bad('invalid_capabilities');
+    }
     const subs = body.subscriptions ?? [];
     const methods = body.methods ?? [];
+    if (!Array.isArray(subs) || !Array.isArray(methods) || subs.some((s) => !s || typeof s !== 'object')) return bad(t('server.invalidBackup'));
     const mode = body.mode === 'replace' ? 'replace' : 'merge';
     // 同一 id 出现两次时校验看到的是第一条、入库的是最后一条，关联与指标引用会对不上
     const seen = new Set<string>();
@@ -931,38 +1039,92 @@ async function routes(req: Request, env: Env, path: string): Promise<Response> {
       if (seen.has(s?.id)) return bad(t('server.duplicateId', { id: String(s.id) }));
       seen.add(s?.id);
     }
+    const validateMethods = (fx: FxTable, existing: PaymentMethod[]) => {
+      const ids = new Set(methods.map((m) => m?.id));
+      if (ids.size !== methods.length || methods.some((m) => !m)) return t('server.invalidMethod');
+      const combined = [...existing.filter((m) => !ids.has(m.id)), ...methods];
+      for (const pm of methods) {
+        const error = methodError(
+          fx,
+          combined,
+          existing.find((x) => x.id === pm?.id),
+          pm,
+        );
+        if (error) return t('server.invalidItem', { name: pm?.name ?? '?', error });
+      }
+    };
     if (mode === 'replace') {
-      const err = invalidIn(subs, subs);
-      if (err) return bad(err);
-    }
-    // 与网页钱包、MCP 同一套支付方式校验；合并导入时已存的同 id 记录原币种放行
-    const existing = mode === 'merge' ? await loadMethods(env) : [];
-    const fx = await getFx(env);
-    for (const pm of methods) {
-      const error = methodError(
-        fx,
-        existing.find((x) => x.id === pm?.id),
-        pm,
-      );
-      if (error) return bad(t('server.invalidItem', { name: pm?.name ?? '?', error }));
-    }
-    if (mode === 'replace') {
+      const error = invalidIn(subs, subs) ?? validateMethods(await getFx(env), []);
+      if (error) return bad(error);
       const failed = await backupBeforeReplace(env);
       if (failed) return bad(failed, 502);
     }
     const refused = await withRevRetry(async (): Promise<Response | undefined> => {
       // 合并导入可能覆盖别的订阅正在关联的指标或主订阅，按导入后的整个账本查并用 rev 守卫提交
       const { rev: expectedRev, subscriptions: before } = await loadSubsWithRev(env);
+      const existingMethods = await loadMethods(env);
+      const ctx = { view: 'ledger.v1', capabilities: client } as const;
+      const current = { subscriptions: before, methods: existingMethods };
+      const incoming = { subscriptions: subs, methods };
+      const incompatible = () => json({ error: 'ledger_requires_newer_client', code: 'invalid', reason: 'ledger_requires_newer_client' }, 400);
+      if (mode === 'merge') {
+        const error = validateMethods(await getFx(env), existingMethods);
+        if (error) return bad(error);
+      }
+      if (!checkWholeLedgerCapability(inspectLedgerRequirements(current), inspectLedgerRequirements(incoming), client, SERVER_CAPABILITIES))
+        return incompatible();
+      // Use fresh arrays on every retry, so restored fields never leak from a stale snapshot.
+      const mergedSubs = [...subs],
+        mergedMethods = [...methods];
+      if (hasExplicitClient && mode === 'replace' && (ledgerHasUnsupportedFields(current, ctx) || ledgerHasUnsupportedFields(incoming, ctx)))
+        return incompatible();
+      if (mode === 'merge') {
+        const lift = hasExplicitClient ? liftMergeWrite : liftWrite;
+        const add = { methods: [] as PaymentMethod[], subscriptions: [] as Subscription[] };
+        for (const [i, pm] of methods.entries()) {
+          const old = existingMethods.find((m) => m.id === pm.id);
+          if (!old) {
+            add.methods.push(pm);
+            continue;
+          }
+          const lifted = lift('method/' + pm.id, old, pm, ctx);
+          if (!lifted.ok) return lossy();
+          mergedMethods[i] = lifted.doc as PaymentMethod;
+        }
+        for (const [i, sub] of subs.entries()) {
+          const old = before.find((s) => s.id === sub.id);
+          if (!old) {
+            add.subscriptions.push(sub);
+            continue;
+          }
+          const lifted = lift('sub/' + sub.id, old, sub, ctx);
+          if (!lifted.ok) return lossy();
+          mergedSubs[i] = lifted.doc as Subscription;
+          if (hasExplicitClient && !client.protocol.includes('method.delete.v1')) {
+            for (const id of unboundMethodsBetween(old, mergedSubs[i])) {
+              if (
+                hasUnsupportedFields(
+                  'method/' + id,
+                  existingMethods.find((m) => m.id === id),
+                  ctx,
+                )
+              )
+                return lossy();
+            }
+          }
+        }
+        if (hasExplicitClient && ledgerHasUnsupportedFields(add, ctx)) return incompatible();
+      }
       const imported = new Set(subs.map((s) => s.id));
-      const afterSubs = [...(mode === 'merge' ? before.filter((s) => !imported.has(s.id)) : []), ...subs];
-      const err = mode === 'merge' ? invalidIn(subs, afterSubs) : undefined;
+      const afterSubs = [...(mode === 'merge' ? before.filter((s) => !imported.has(s.id)) : []), ...mergedSubs];
+      const err = mode === 'merge' ? invalidIn(mergedSubs, afterSubs) : undefined;
       if (err) return bad(err);
       const linkError =
         meterLinkError(before, afterSubs) ??
         bundleLinkError(before, afterSubs) ??
         (mode === 'merge' ? subs.map((s) => bundleChildrenError(s.id, before, afterSubs)).find(Boolean) : undefined);
       if (linkError) return bad(linkError);
-      await replaceAll(env, subs, methods, mode, expectedRev);
+      await replaceAll(env, mergedSubs, mergedMethods, mode, expectedRev);
       return undefined;
     });
     if (refused) return refused;
@@ -987,6 +1149,7 @@ async function routes(req: Request, env: Env, path: string): Promise<Response> {
       const fx = await refreshFx(env);
       return json(fx, 200, await getRev(env));
     } catch (e) {
+      if (e instanceof WriteConflict || e instanceof RevConflictError) throw e;
       return bad(e instanceof Error ? e.message : t('server.refreshFailed'), 502);
     }
   }
@@ -1007,6 +1170,10 @@ async function routes(req: Request, env: Env, path: string): Promise<Response> {
       } catch (e) {
         return bad(e instanceof Error ? e.message : String(e));
       }
+    }
+    if (cm && method === 'DELETE') {
+      await deleteChat(env, cm[1]);
+      return json({ ok: true });
     }
   }
   if (path === '/api/assistant/chat' && method === 'POST') {

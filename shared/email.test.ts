@@ -375,3 +375,121 @@ test('CID 内联图片边界：重复路径去重、CID 碰撞后缀、大小上
   assert.equal(rRead.attachments.length, 1);
   assert.ok(Date.now() - tRead < 500, 'stalled stream read/cancel must stop within budget');
 });
+
+test('合租到期前提醒不会出现 {headline} 占位符或 0 项，单条无后缀且多分组按邮件顺序选头条', () => {
+  const paidAnnual = (id: string, name: string) => ({
+    id,
+    name,
+    share: 100,
+    fee: 100,
+    feeCurrency: 'CNY',
+    billEvery: 12,
+    joined: '2026-01-01',
+    receipts: [{ id: `r-${id}`, date: '2026-01-01', amount: 100, currency: 'CNY', periods: ['2026-01-01'] }],
+  });
+  const ytSub = (members: Array<Record<string, unknown>>): Subscription =>
+    sub({
+      id: 'yt',
+      name: 'YouTube Premium',
+      price: 400,
+      currency: 'CNY',
+      cycle: { unit: 'year', every: 1 },
+      start: '2026-01-01',
+      remindDays: 0,
+      share: { role: 'owner', seats: 4, since: '2026-01-01', members: members as NonNullable<Subscription['share']>['members'] },
+    });
+
+  // 复现 2026-12-29：仅 3 位成员将于 2027-01-01（d = 3）到期
+  loadLocale('zh-CN');
+  const st3 = state([ytSub([paidAnnual('m1', '成员甲'), paidAnnual('m2', '成员乙'), paidAnnual('m3', '成员丙')])]);
+  const d3 = buildDaily(st3, '2026-12-29')!;
+  assert.equal(d3.title, '成员甲 的 YouTube Premium 该收钱了 等 3 项');
+  assert.equal(d3.subject, '订阅提醒｜成员甲 的 YouTube Premium 该收钱了 等 3 项');
+  const rendered3 = renderEmail(d3, SITE);
+  for (const out of [rendered3.html, rendered3.text]) {
+    assert.ok(!out.includes('{headline}'));
+    assert.ok(!out.includes('等 0 项'));
+  }
+
+  // 英文单条到期前提醒（d = 7）：不应出现 + 0 more / + -1 more / {headline}
+  loadLocale('en');
+  const d1 = buildDaily(state([ytSub([paidAnnual('m1', 'Member A')])]), '2026-12-25')!;
+  assert.equal(d1.subject, 'Subscription reminder: Time to collect from Member A for YouTube Premium');
+  assert.ok(!d1.title!.includes('{headline}'));
+  assert.ok(!/\+ (0|-1) more/.test(d1.title!));
+
+  // 多分组并存：按邮件分区优先级选头条，count 计入所有分组条目
+  loadLocale('zh-CN');
+  const mixed = state([
+    sub({ id: 'end1', name: 'EndingSoon', cycle: { unit: 'year', every: 1 }, start: '2026-01-15', end: '2027-01-01', remindDays: 3 }),
+    sub({ id: 'ren1', name: 'RenewFirst', start: '2026-01-01', remindDays: 3 }),
+    ytSub([paidAnnual('m1', '即将到期成员')]),
+  ]);
+  const dm = buildDaily(mixed, '2026-12-29')!;
+  assert.ok(dm.title!.startsWith('RenewFirst '), dm.title);
+  assert.ok(dm.title!.endsWith('等 3 项'), dm.title);
+
+  // 合租 + 余额预警：余额预警优先于即将到期合租
+  const balMix = state([ytSub([paidAnnual('m1', '即将到期成员')])]);
+  balMix.methods = [{ id: 'w', name: 'Wallet A', kind: 'giftcard', currency: 'USD', balance: 10, balanceAsOf: '2026-12-01', balanceExpires: '2027-01-01' }];
+  const db = buildDaily(balMix, '2026-12-29')!;
+  assert.ok(db.title!.startsWith('Wallet A '), db.title);
+  assert.ok(db.title!.endsWith('等 2 项'), db.title);
+
+  // 同属合租：已到期/逾期（d <= 0）优先于到期前预告（d > 0）
+  const overdueMember = {
+    id: 'm-over',
+    name: '逾期成员',
+    share: 100,
+    fee: 100,
+    feeCurrency: 'CNY',
+    billEvery: 12,
+    joined: '2026-12-22',
+    firstPeriod: 'prorate',
+  };
+  const dc = buildDaily(state([ytSub([paidAnnual('m1', '预告成员'), overdueMember])]), '2026-12-29')!;
+  assert.ok(dc.title!.startsWith('逾期成员 的 YouTube Premium 该收钱了'), dc.title);
+  assert.ok(dc.title!.endsWith('等 2 项'), dc.title);
+
+  // 逐类独立触发检查（ending / expires / lowBalance / trial / due / renew / 合租 d=7 与 d=3）：绝不泄露未插值占位符或负计数
+  const isolatedCases: Array<[string, AppState, string]> = [
+    [
+      'ending',
+      state([sub({ id: 'i-end', name: 'EndOnly', cycle: { unit: 'year', every: 1 }, start: '2026-01-15', end: '2027-01-01', remindDays: 3 })]),
+      '2026-12-29',
+    ],
+    [
+      'expires',
+      {
+        ...state([]),
+        methods: [{ id: 'w-exp', name: 'ExpWallet', kind: 'giftcard', currency: 'USD', balance: 20, balanceAsOf: '2026-12-01', balanceExpires: '2027-01-01' }],
+      },
+      '2026-12-29',
+    ],
+    [
+      'lowBalance',
+      {
+        ...state([sub({ id: 'i-low', name: 'LowSub', price: 30, currency: 'USD', methodId: 'w-low', start: '2026-01-01', remindDays: 0 })]),
+        methods: [{ id: 'w-low', name: 'LowWallet', kind: 'prepaid', currency: 'USD', balance: 10, balanceAsOf: '2026-12-28', lowRunwayDays: 30 }],
+      },
+      '2026-12-29',
+    ],
+    ['trial', state([sub({ id: 'i-tri', name: 'TrialOnly', status: 'trial', trialEnd: '2027-01-01', start: '2026-12-15', remindDays: 3 })]), '2026-12-29'],
+    ['due', state([sub({ id: 'i-due', name: 'DueToday', start: '2026-01-29', remindDays: 0 })]), '2026-12-29'],
+    ['renew', state([sub({ id: 'i-ren', name: 'RenewSoon', start: '2026-01-01', remindDays: 3 })]), '2026-12-29'],
+    ['carpool-d7', state([ytSub([paidAnnual('m1', 'D7成员')])]), '2026-12-25'],
+    ['carpool-d3', state([ytSub([paidAnnual('m1', 'D3成员')])]), '2026-12-29'],
+  ];
+  for (const loc of ['zh-CN', 'en'] as const) {
+    loadLocale(loc);
+    for (const [label, st, day] of isolatedCases) {
+      const msg = buildDaily(st, day);
+      assert.ok(msg, `${loc} ${label} should emit a reminder`);
+      const rendered = renderEmail(msg!, SITE);
+      for (const field of [msg!.subject, msg!.title ?? '', rendered.html, rendered.text]) {
+        assert.ok(!/\{[a-zA-Z0-9_]+\}/.test(field), `${loc} ${label} leaked placeholder: ${field}`);
+        assert.ok(!/(?:等\s*(?:0|-\d+)\s*项|\+\s*(?:0|-\d+)\s*more)/.test(field), `${loc} ${label} bad count: ${field}`);
+      }
+    }
+  }
+});

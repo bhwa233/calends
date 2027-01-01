@@ -1,4 +1,17 @@
 {
+  "chain": {
+    "fallback": "兜底支付方式",
+    "fee": "手续费",
+    "percent": "费率",
+    "fixed": "固定费用",
+    "foreign": "仅外币",
+    "points": "积分点数",
+    "unit": "单位",
+    "bound": "关联通道",
+    "indirect": "间接订阅",
+    "switch": "{date} 起转由 {name} 支付，切换前剩 {amount}",
+    "estimate": "预估实扣"
+  },
   "title": "钱包",
   "sub": "{count} 种支付方式",
   "subDrag": "{count} 种支付方式\n拖动卡片调整顺序",
@@ -10,7 +23,13 @@
   "unassigned": "待补支付方式\n{count}",
   "runway": {
     "drain": "每月约扣 {amount}",
-    "scale": { "today": "今天", "m3": "3 个月", "m6": "半年", "m9": "9 个月", "y1": "1 年" },
+    "scale": {
+      "today": "今天",
+      "m3": "3 个月",
+      "m6": "半年",
+      "m9": "9 个月",
+      "y1": "1 年"
+    },
     "noSubs": "没有关联的计费订阅。",
     "shortNow": "余额不够 {date}（{rel}）{name} 的 {amount}。撑满一年需再充 {topup}。",
     "shortLater": "还能扣 {periods}，在 {date}（{rel}）的 {name} 前用完。撑满一年需再充 {topup}。",

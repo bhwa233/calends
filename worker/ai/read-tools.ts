@@ -1,3 +1,4 @@
+import { paymentEstimate, resolveChargeFunding } from '../../shared/funding-resolve.ts';
 import { amountTotal, chargesTotal, dueTotal, emptyTotal, sumTotals, type FxTotal } from '../../shared/fx-total.ts';
 import { FILE_EXT, fileBadgeKind, fileReceiptPerson, fileTitle, filesOf } from '../../shared/files.ts';
 import { partialOut } from './tool-views.ts';
@@ -5,7 +6,9 @@ import { searchServices, serviceDisplayName } from '../../shared/service-catalog
 import { SERVICES, serviceCategory } from './tool-kit.ts';
 import {
   chargeMethodId,
-  chargeSources,
+  walletWaterfall,
+  toPoints,
+  subscriptionsViaMethod,
   activePhases,
   addMonths,
   cashChargesBetween,
@@ -23,7 +26,11 @@ import {
   memberLedger,
   monthlyPriceTotal,
   myShareFactor,
+  nextCharge,
   phaseSubs,
+  pointsMethodOf,
+  priceAt,
+  roundPointsInput,
   runwayFor,
   stopSummary,
   totals,
@@ -315,16 +322,20 @@ export const get_subscription: Tool = {
           case 'price_history':
             return phases.flatMap((p) => (p.priceHistory ?? []).map((x) => ({ ...x, phase: p.start })));
           case 'phases':
-            return phases.map((p) => ({
-              start: p.start,
-              end: p.end,
-              price: p.price,
-              currency: p.currency,
-              cycle: p.cycle,
-              note: 'note' in p ? p.note : undefined,
-              method: p.methodId ?? null,
-              planned: p.planned,
-            }));
+            return phases.map((p) => {
+              const pm = pointsMethodOf(st.methods, p.methodId, p.currency);
+              return {
+                start: p.start,
+                end: p.end,
+                price: p.price,
+                ...(pm ? { points_price: { amount: roundPointsInput(p.price, pm.points), unit: pm.points.unit } } : {}),
+                currency: p.currency,
+                cycle: p.cycle,
+                note: 'note' in p ? p.note : undefined,
+                method: p.methodId ?? null,
+                planned: p.planned,
+              };
+            });
           case 'members':
             return (s.share?.members ?? []).map(({ receipts: _r, waivers: _w, ...member }) => member);
           case 'receipts':
@@ -356,9 +367,26 @@ export const get_subscription: Tool = {
     const to = addMonths(today, Number(a.months_forward ?? 6));
     const px = s.proxy;
     const collect = collectCcy(st);
+    const next = nextCharge(view, today);
+    const cur = currentPhase(view, today);
+    const nextRow = next
+      ? chargesBetween(view, next, next, today).find(
+          (c) => !c.kind && !c.paidOn && !(c.date === today && (c.sub.payments ?? []).some((p) => !p.kind && p.date === today)),
+        )
+      : undefined;
+    const nextPhase = next && !nextRow ? cur : undefined;
+    const nextMethodId = nextRow ? chargeMethodId(nextRow) : nextPhase?.methodId;
+    const nextMethod = nextMethodId ? st.methods.find((m) => m.id === nextMethodId) : undefined;
+    const nextAmount = nextRow ? nextRow.amount : nextPhase ? priceAt(nextPhase, next!) : NaN;
+    const nextCurrency = nextRow ? nextRow.currency : nextPhase?.currency;
+    const nextEstimate =
+      next && nextMethod && nextCurrency && Number.isFinite(nextAmount) && (nextMethod.fee || nextMethod.fallbackMethodId)
+        ? paymentEstimate(st, nextMethod, nextAmount, nextCurrency, next, today, s.id)
+        : undefined;
     return {
       ...row(st, s, today, out),
       record: s, // Complete editable history, stable receipt indices and original currencies.
+      ...(nextEstimate && (nextEstimate.estimated_settled || nextEstimate.suggested_funding) ? { next_charge_estimate: nextEstimate } : {}),
       notes: s.notes ?? null,
       // 文件中心里挂在这个订阅上的文件（只读元数据，不含内容）：kind 为 contract 时 date 是合同期开始日，charge 为扣款日，receipt 为合租/代付收款凭证，sub 为订阅资料
       files: filesOf(st.files ?? [], s.id).map((f) => {
@@ -420,6 +448,11 @@ export const get_subscription: Tool = {
         ...(isManual(v) ? { manual_due: manualDueOf(v) ?? null } : {}),
         region: v.region ?? null,
         method: st.methods.find((m) => m.id === v.methodId)?.name ?? null,
+        ...(() => {
+          const pm = st.methods.find((m) => m.id === v.methodId);
+          const fb = pm?.fallbackMethodId ? st.methods.find((m) => m.id === pm.fallbackMethodId) : undefined;
+          return fb ? { fallback_method: fb.name } : {};
+        })(),
         price_history: v.priceHistory ?? null,
         planned: !!v.planned,
         ...(v.bundle?.parentId
@@ -504,7 +537,8 @@ export const list_charges: Tool = {
     const items = charges.map((c) => chargeRow(st, c, out));
     // 有一笔折算不了，合计就是 null 并标出缺哪些币种，不把它当 0 加进去
     const sum = (k: 'converted' | 'my') => fin(items.reduce((t, i) => t + ((k === 'my' ? i.my_amount : i.amount.converted) ?? NaN), 0));
-    const missing = [...new Set(charges.filter((c) => !Number.isFinite(chargeBaseOrNaN(st, c, out ?? st.settings.baseCurrency))).map(chargeCcy))].sort();
+    // A fully covered charge needs FX for its gross amount only.
+    const missing = [...new Set(charges.filter((_, i) => (scope === 'mine' ? items[i].my_amount : items[i].amount.converted) === null).map(chargeCcy))].sort();
     return {
       from,
       to,
@@ -548,9 +582,9 @@ export const spending_stats: Tool = {
     const groups = new Map<string, { key: string; label: string; total: number; count: number; missing: boolean; partial: FxTotal }>();
     const fxMissing = new Set<string>();
     let total = 0;
-    const add = (key: string, label: string, v: number, ccy: string, original: number) => {
+    const add = (key: string, label: string, v: number, ccy: string, original: number, fxTotal?: FxTotal) => {
       const g = groups.get(key) ?? { key, label, total: 0, count: 0, missing: false, partial: emptyTotal() };
-      g.partial = sumTotals([g.partial, amountTotal(original, ccy, v)]);
+      g.partial = sumTotals([g.partial, fxTotal ?? amountTotal(original, ccy, v)]);
       if (Number.isFinite(v)) g.total += v;
       else {
         g.missing = true;
@@ -559,26 +593,37 @@ export const spending_stats: Tool = {
       g.count++;
       groups.set(key, g);
     };
+    const waterfall = by === 'method' ? walletWaterfall(st, today, to) : undefined;
     for (const c of chargesIn(st, from, to, today, scope)) {
       if (a.include_projected === false && c.projected) continue;
       if (ids && !ids.has(c.sub.id)) continue;
       const sub = st.subscriptions.find((x) => x.id === c.sub.id) ?? c.sub;
       // 缺汇率为 NaN：标为不完整而不是算进 0
-      const v = chargeBaseOrNaN(st, c, out) * (scope === 'mine' ? myShareFactor(c.sub, c.date) : 1);
+      const factor = scope === 'mine' ? myShareFactor(c.sub, c.date) : 1;
+      const v = factor === 0 ? 0 : chargeBaseOrNaN(st, c, out) * factor;
       const ccy = chargeCcy(c);
-      // 按支付方式分组时，拆分付款按份额分到各来源
-      for (const x of by === 'method' ? chargeSources(c) : [{ methodId: chargeMethodId(c), share: 1 }]) {
-        const m = st.methods.find((y) => y.id === x.methodId);
-        const [key, label] = groupOf(by, c, sub, m);
-        add(
-          key,
-          label,
-          v * x.share,
-          ccy,
-          (c.settled && !c.projected ? c.settled.amount : c.amount) * (scope === 'mine' ? myShareFactor(c.sub, c.date) : 1) * x.share,
+      if (by === 'method') {
+        for (const x of resolveChargeFunding(st, c, { waterfall, currency: out, scope: scope === 'mine' ? 'mine' : 'gross' })) {
+          const [key, label] = groupOf(
+            by,
+            c,
+            sub,
+            st.methods.find((y) => y.id === x.methodId),
+          );
+          total += x.total.incomplete ? NaN : x.total.value;
+          const original = x.settled ?? x;
+          add(key, label, x.total.incomplete ? NaN : x.total.value, original.currency, original.amount, x.total);
+        }
+      } else {
+        const [key, label] = groupOf(
+          by,
+          c,
+          sub,
+          st.methods.find((y) => y.id === chargeMethodId(c)),
         );
+        add(key, label, v, ccy, (c.settled && !c.projected ? c.settled.amount : c.amount) * factor);
       }
-      total += v;
+      if (by !== 'method') total += v;
     }
     let transferTotal = 0;
     if (a.include_transfers === true && scope !== 'proxy') {
@@ -680,7 +725,7 @@ export const get_trends: Tool = {
 export const list_payment_methods: Tool = {
   name: 'list_payment_methods',
   description:
-    'Payment methods (bank cards, App Store region balances, crypto cards, prepaid balances…) with current estimated balance, monthly drain, runway (how long the balance lasts, first shortfall) and a top-up suggestion.',
+    'Payment methods with current balance (denominated in points for points wallets, with fiat valuation), fee rules, fallback switch, bound channels, indirect subscriptions, monthly drain, first shortfall and a top-up suggestion.',
   inputSchema: obj({ topup_months: { type: 'integer', default: 6 } }),
   async run(a, ctx) {
     const { st, today } = await state(ctx);
@@ -691,12 +736,18 @@ export const list_payment_methods: Tool = {
         const p = plans.find((x) => x.method.id === m.id);
         return {
           record: m,
-          top_ups: (m.topUps ?? []).map((p, index) => ({ index, ...p })),
+          top_ups: (m.topUps ?? []).map((tp, index) => ({ index, ...(m.points ? { points: fin(toPoints(tp.amount, m.points)) } : {}), ...tp })),
           id: m.id,
           name: m.name,
           kind: m.kind,
           currency: m.currency,
           region: m.region ?? null,
+          fallback_method_id: m.fallbackMethodId ?? null,
+          bound_methods: st.methods.filter((x) => x.fallbackMethodId === m.id).map(({ id, name }) => ({ id, name })),
+          indirect_subscriptions: subscriptionsViaMethod(st, m.id, today).map(({ id, name }) => ({ id, name })),
+          fee: m.fee ?? null,
+          points: m.points ?? null,
+          points_balance: m.points && r ? fin(toPoints(r.current, m.points)) : null,
           balance: r ? fin(r.current) : (m.balance ?? null),
           balance_as_of: m.balanceAsOf ?? null,
           balance_expires: m.balanceExpires ?? null,
@@ -712,8 +763,17 @@ export const list_payment_methods: Tool = {
                 ...partialOut(r.partial.monthlyDrain),
                 totals: { current: partialOut(r.partial.current), monthly_drain: partialOut(r.partial.monthlyDrain), topup: partialOut(r.partial.topUp12m) },
                 monthly_drain: fin(r.monthlyDrain),
+                ...(m.points ? { points_monthly_drain: fin(toPoints(r.monthlyDrain, m.points)) } : {}),
                 // 余额估算或月耗用到了折算不了的扣款：数字为 null，不当成 0
                 incomplete: !Number.isFinite(r.current) || !Number.isFinite(r.monthlyDrain) || ('incomplete' in r && !!r.incomplete),
+                fallback_switch: r.fallbackSwitch
+                  ? {
+                      method_id: r.fallbackSwitch.methodId,
+                      date: r.fallbackSwitch.date,
+                      before_switch: fin(r.fallbackSwitch.beforeSwitch),
+                      name: r.fallbackSwitch.charge.sub.name,
+                    }
+                  : null,
                 covered_charges: r.coveredCharges,
                 runs_out_on: r.runsOutOn ?? null,
                 shortfall: r.shortfall ? { date: r.shortfall.date, name: r.shortfall.sub.name, amount: fin(r.shortfall.amount) } : null,
@@ -723,7 +783,13 @@ export const list_payment_methods: Tool = {
             : null,
           topup:
             p && (p.need > 0 || !Number.isFinite(p.need))
-              ? { ...partialOut(p.partial.need), need: fin(p.need), min_need: fin(p.minNeed), deadline: p.deadline ?? null }
+              ? {
+                  ...partialOut(p.partial.need),
+                  need: fin(p.need),
+                  min_need: fin(p.minNeed),
+                  ...(m.points ? { points_need: fin(toPoints(p.need, m.points)), points_min_need: fin(toPoints(p.minNeed, m.points)) } : {}),
+                  deadline: p.deadline ?? null,
+                }
               : null,
         };
       }),

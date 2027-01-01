@@ -1,17 +1,45 @@
 // App 同步协议的操作集（docs/sync-api.md「操作」）：在 BatchStore 的内存快照上执行一个操作。
 // 意图操作直接调现有 MCP 写工具（同一校验与账务口径）；同 id 新建、期望值、补丁原值、按内容定位这些同步专有的前置检查在本层做，
 // 不改工具行为，MCP 与网页不受影响。返回 ok 或拒绝码；非业务异常（引擎缺陷）按 invalid / engine_error 拒绝并告警。
+import { verifyCredit, legacyCredit, hiddenFallbackReference, liftMethodCascade } from '../shared/ledger-kernel.ts';
+import { applyReceipts, executeCommand, reconcileCredits } from './method-commands.ts';
+import {
+  SCHEMA_FIELDS,
+  checkWholeLedgerCapability,
+  inspectLedgerRequirements,
+  hasUnsupportedFields,
+  ledgerHasUnsupportedFields,
+  liftWrite,
+  projectDoc,
+  projectedHash,
+  type ProjectionContext,
+} from '../shared/sync-projection.ts';
+import { validateToolInput, type Schema } from '../shared/tool-schema.ts';
+import { validDay } from '../shared/billing.ts';
 import { t } from '../shared/i18n.ts';
-import { type PaymentMethod, type Person, type Subscription } from '../shared/types.ts';
+import { type AppState, type PaymentMethod, type Person, type Subscription } from '../shared/types.ts';
 import { paymentsOn } from '../shared/phases.ts';
 import { prepareSubWrite } from '../shared/sub-write.ts';
 import { deleteMethodData, validateMethod } from '../shared/ledger-edit.ts';
-import { canonicalJson, contentHash, isSyncedSetting, PATCH_FIELDS, projectSettings, splitKey, type RejectCode } from '../shared/sync-check.ts';
+import {
+  canonicalJson,
+  encodeRejectReason,
+  EMPTY_CAPABILITIES,
+  SERVER_CAPABILITIES,
+  isSyncedSetting,
+  PATCH_FIELDS,
+  projectSettings,
+  splitKey,
+  unboundMethodsBetween,
+  type RejectCode,
+} from '../shared/sync-check.ts';
 import { TOOLS } from './ai/mcp-tools.ts';
-import type { Tool, ToolCtx } from './ai/tool-kit.ts';
+import { findSub, matchingMethods, methodRef, personTarget, type Tool, type ToolCtx } from './ai/tool-kit.ts';
 import type { Env } from './env.ts';
 import { ledgerEditWrites, type LedgerWrites } from './store.ts';
 import type { BatchStore } from './sync-store.ts';
+
+export { unboundMethodsBetween };
 
 export interface SyncOp {
   name: string;
@@ -34,9 +62,22 @@ export interface SyncOp {
   clear?: boolean;
 }
 
-export type OpResult = { ok: true; rotate?: boolean } | { ok: false; code: RejectCode; detail: string };
+export type OpResult = { ok: true; rotate?: boolean } | { ok: false; code: RejectCode; detail: string; failedIndex?: number; failedDeleteTargets?: string[] };
 
-const GENERIC = ['noop', 'patch', 'create', 'delete', 'replace', 'set_member', 'fx_fill', 'import_ledger'];
+const GENERIC = [
+  'top_up',
+  'calibrate_balance',
+  'delete_method',
+  'atomic',
+  'noop',
+  'patch',
+  'create',
+  'delete',
+  'replace',
+  'set_member',
+  'fx_fill',
+  'import_ledger',
+];
 
 /**
  * 可作为同步意图的写工具：sync-design 4.2 的显式清单。新增 MCP 写工具不会自动进入同步；
@@ -124,6 +165,7 @@ export function requiredExpect(name: string, a: Record<string, unknown>): string
     case 'update_payment_method': {
       if (action === 'create' || action === 'delete') return undefined;
       const keys = set.filter((k) => k !== 'balance' && k !== 'balanceAsOf');
+      if ('fallback_method' in a) keys.push('fallbackMethodId');
       if (typeof a.name === 'string') keys.push('name');
       if (typeof a.region === 'string') keys.push('region');
       if (a.balance !== undefined || set.includes('balance') || set.includes('balanceAsOf')) keys.push('balance', 'balanceAsOf');
@@ -159,7 +201,22 @@ export const OP_VERSIONS: Record<string, [number, number]> = Object.fromEntries(
  */
 const NULLABLE = {
   sub: ['icon', 'url', 'manageUrl', 'methodId', 'region', 'remindDays', 'account', 'notes', 'expires', 'trialEnd', 'chargeLeadDays', 'cancelLeadDays'],
-  method: ['color', 'region', 'notes', 'lowRunwayDays', 'brand', 'logo', 'bank', 'network', 'phone', 'url', 'balanceExpires'],
+  method: [
+    'color',
+    'region',
+    'notes',
+    'lowRunwayDays',
+    'brand',
+    'logo',
+    'bank',
+    'network',
+    'phone',
+    'url',
+    'balanceExpires',
+    'fallbackMethodId',
+    'fee',
+    'points',
+  ],
 } as const;
 
 /** 没有存值时的等效值：续费提前天数缺省即 0（billing.ts 的 ?? 0），补丁比较与清空都按它 */
@@ -173,9 +230,33 @@ export function parseOpName(name: unknown): { base: string; version: number } | 
   if (!m) return undefined;
   const range = OP_VERSIONS[m[1]];
   const version = Number(m[2]);
-  return range && version >= range[0] && version <= range[1] ? { base: m[1], version } : undefined;
+  return String(version) === m[2] && range && version >= range[0] && version <= range[1] ? { base: m[1], version } : undefined;
 }
 
+export function expandSyncMutations(mutations: readonly { mid: number; op: SyncOp }[]): { mid: number; op: SyncOp }[] {
+  return mutations.flatMap(({ mid, op }) => {
+    if (parseOpName(op.name)?.base !== 'atomic') return [{ mid, op }];
+    const ops = op.args?.ops;
+    const id = op.args?.commandId;
+    if (!isDate(op.at?.date) || !validDay(op.at.date) || typeof id !== 'string' || !id.trim() || id.length > 200 || !Array.isArray(ops) || !ops.length)
+      throw new Error('invalid_atomic');
+    for (let i = 0; i < ops.length; i++) if (!(i in ops)) throw new Error('invalid_atomic');
+    return ops.map((child: SyncOp) => {
+      const parsed = parseOpName(child?.name);
+      if (
+        !parsed ||
+        parsed.base === 'atomic' ||
+        parsed.base === 'import_ledger' ||
+        child.args?.commandId === id ||
+        (child.at !== undefined && (!isDate(child.at?.date) || !validDay(child.at.date)))
+      )
+        throw new Error('invalid_atomic');
+      return { mid, op: { ...child, at: child.at ?? op.at } };
+    });
+  });
+}
+
+const lossy = (): OpResult => reject('invalid', encodeRejectReason('lossy_write', 'Edit would discard protected data'));
 const reject = (code: RejectCode, detail = ''): OpResult => ({ ok: false, code, detail });
 const OK: OpResult = { ok: true };
 const norm = (v: unknown) => canonicalJson(v ?? null);
@@ -205,19 +286,109 @@ function patchCheck(
   return { set };
 }
 
+const SUB_TARGET_INTENTS = new Set([
+  'update_subscription',
+  'change_price',
+  'change_plan',
+  'set_status',
+  'record_payment',
+  'delete_payment',
+  'record_transfer',
+  'set_meters',
+  'add_readings',
+  'delete_subscription',
+  'set_share',
+  'save_share_member',
+  'remove_share_member',
+  'record_receivable',
+  'set_proxy',
+]);
+
+export function resolveMethodInStore(store: BatchStore, v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const q = v.trim();
+  if (!q) return null;
+  if (v === q && store.raw('methods', v) !== undefined) return v;
+  const methods = store.ids('methods').map((id) => store.raw('methods', id) as PaymentMethod);
+  const matches = matchingMethods(methods, v);
+  return matches.length === 1 ? matches[0].id : null;
+}
+
+export function effectiveTarget(base: string, op: SyncOp, store?: BatchStore): string | undefined {
+  if (typeof op.target === 'string' && op.target) return op.target;
+  if (base === 'update_settings' || base === 'save_category') return 'kv/settings';
+  if (base === 'save_person') return 'kv/people';
+  if (base === 'update_payment_method') {
+    const raw = op.args?.method;
+    if (typeof raw !== 'string') return;
+    const id = store ? resolveMethodInStore(store, raw) : raw.trim();
+    return id ? 'method/' + id : undefined;
+  }
+  if (!SUB_TARGET_INTENTS.has(base)) return;
+  const raw = op.args?.subscription;
+  if (typeof raw !== 'string' || !raw.trim()) return;
+  const q = raw.trim();
+  if (!store || store.raw('subscriptions', q) !== undefined) return 'sub/' + q;
+  const items = store
+    .ids('subscriptions')
+    .map((id) => store.raw('subscriptions', id) as Subscription)
+    .filter((x) => typeof x?.name === 'string');
+  const lower = q.toLowerCase();
+  const exact = items.filter((x) => x.name.toLowerCase() === lower);
+  const matches = exact.length ? exact : items.filter((x) => x.name.toLowerCase().includes(lower));
+  return matches.length === 1 ? 'sub/' + matches[0].id : undefined;
+}
+
+export function isMethodDelete(op: SyncOp) {
+  return (
+    op.name === 'delete_method@1' ||
+    (op.name === 'update_payment_method@1' && op.args?.action === 'delete') ||
+    ((op.name === 'delete@1' || (op.name === 'replace@1' && op.doc === null)) && typeof op.target === 'string' && op.target.startsWith('method/'))
+  );
+}
+
+// Resolve against the current savepoint, before a delete or rollback changes the names.
+export function deleteTargets(op: SyncOp, store: BatchStore): string[] {
+  if (!isMethodDelete(op)) return [];
+  if (op.name === 'update_payment_method@1') {
+    const id = resolveMethodInStore(store, op.args?.method);
+    return id ? [id] : [];
+  }
+  const target = typeof op.target === 'string' ? splitKey(op.target) : undefined;
+  return target?.kind === 'method' && store.raw('methods', target.id) !== undefined ? [target.id] : [];
+}
+
+export type PinnedDelete = { source: string | null; hasInto: boolean; into: string | null };
+type DeleteCheck = PinnedDelete & { changedId?: string | null; concurrentlyDeletedFixed?: boolean };
+
 /** 文档去掉服务器盖的时间戳后再比较（两端各自盖） */
 const withoutStamp = (d: unknown) => (d && typeof d === 'object' && !Array.isArray(d) ? { ...(d as Record<string, unknown>), updatedAt: undefined } : d);
+
+type DispatchResult = OpResult & { credit?: number };
+const staleCredit = () => reject('expect_failed', encodeRejectReason('balance_basis_changed'));
 
 export class SyncExec {
   private readonly env: Env;
   private readonly store: BatchStore;
-  constructor(env: Env, store: BatchStore) {
+  private readonly projection: ProjectionContext;
+  private readonly generation: string;
+  private readonly pinnedDeletes: Map<string, PinnedDelete>;
+  constructor(
+    env: Env,
+    store: BatchStore,
+    projection: ProjectionContext = { view: 'ledger.v1', capabilities: EMPTY_CAPABILITIES },
+    generation = store.generation,
+    pinnedDeletes = new Map<string, PinnedDelete>(),
+  ) {
+    this.pinnedDeletes = pinnedDeletes;
+    this.projection = { ...projection, policy: projection.policy ?? SCHEMA_FIELDS };
+    this.generation = generation;
     this.env = env;
     this.store = store;
   }
 
   private ctx(today: string): ToolCtx {
-    return { env: this.env, access: { client: 'mcp', scope: 'write' }, store: this.store, today };
+    return { env: this.env, access: { client: 'mcp', scope: 'write' }, store: this.store, managedProjection: true, today };
   }
 
   private async tool(name: string, args: Record<string, unknown>, today: string): Promise<OpResult> {
@@ -235,22 +406,208 @@ export class SyncExec {
 
   /** 对象键 → 当前文档（未推导的原始 JSON）；kv/settings 为同步投影 */
   current(key: string): unknown {
+    return projectDoc(key, this.canonical(key), this.projection);
+  }
+  private canonical(key: string): unknown {
     const k = splitKey(key);
     if (!k) return undefined;
     if (k.kind === 'sub') return this.store.raw('subscriptions', k.id);
     if (k.kind === 'method') return this.store.raw('methods', k.id);
-    if (k.kind === 'kv') return k.id === 'settings' ? projectSettings(this.settings()) : this.store.rawKv('people');
+    if (k.kind === 'kv') return k.id === 'settings' ? this.store.rawKv('settings') : this.store.rawKv('people');
     return undefined;
   }
 
-  /** 执行一个操作；调用方负责保存点与回滚 */
-  async run(op: SyncOp): Promise<OpResult> {
-    const { base } = parseOpName(op.name)!;
+  private protectedCascade(before: Subscription, after?: Subscription): OpResult | undefined {
+    if (this.projection.capabilities.protocol.includes('method.delete.v1')) return;
+    for (const id of unboundMethodsBetween(before, after)) {
+      const key = 'method/' + id;
+      if (hasUnsupportedFields(key, this.canonical(key), this.projection))
+        return reject('invalid', encodeRejectReason('lossy_write', 'Protected method reference'));
+    }
+  }
+
+  // Only tool references can resolve to a different card. ID commands keep their own replay and conflict rules.
+  private pinDelete(op: SyncOp, mid: number | undefined, childIdx: number): DeleteCheck | undefined {
+    if (!isMethodDelete(op)) return;
+    const resolvedSource = deleteTargets(op, this.store)[0] ?? null;
+    if (op.name !== 'update_payment_method@1') return { source: resolvedSource, hasInto: false, into: null };
+    const hasInto = op.args?.migrate_to != null && op.args.migrate_to !== '';
+    const resolvedInto = hasInto ? resolveMethodInStore(this.store, op.args?.migrate_to) : null;
+    const resolved = { source: resolvedSource, hasInto, into: resolvedInto };
+    if (mid === undefined) return resolved;
+    const slot = `${mid}:${childIdx}`;
+    const pinned = this.pinnedDeletes.get(slot);
+    if (!pinned) {
+      this.pinnedDeletes.set(slot, resolved);
+      return resolved;
+    }
+    const fixedTarget = typeof op.target === 'string' ? splitKey(op.target) : undefined;
+    const fixedId = fixedTarget?.kind === 'method' ? fixedTarget.id : null;
+    const concurrentlyDeletedFixed =
+      fixedId !== null && pinned.source === fixedId && resolvedSource === null && this.store.raw('methods', fixedId) === undefined && !hasInto;
+    const sourceChanged = pinned.source !== resolvedSource && !concurrentlyDeletedFixed;
+    const intoChanged = pinned.hasInto && pinned.into !== resolvedInto;
+    if (sourceChanged || intoChanged) return { ...pinned, changedId: sourceChanged ? pinned.source : pinned.into };
+    return { ...resolved, concurrentlyDeletedFixed };
+  }
+
+  /** 执行一个操作，调用方负责保存点与回滚 */
+  async run(op: SyncOp, mid?: number, childIdx = 0, groupDeletes?: Set<string>): Promise<OpResult> {
+    const deletion = this.pinDelete(op, mid, childIdx);
+    const id = deletion?.source;
+    if (id) groupDeletes?.add(id);
+    // A migration may remove the source before reconciliation fails. Capture it at the
+    // savepoint and let the caller check existence after restoring the failed operation.
+    const sourceAtSavepoint = id && this.store.raw('methods', id) !== undefined ? id : undefined;
+    const changedId = deletion?.changedId;
+    const result =
+      changedId !== undefined
+        ? reject('expect_failed', encodeRejectReason('target_changed', changedId ? 'method/' + changedId : ''))
+        : await this.execute(op, mid, deletion);
+    if (!result.ok && sourceAtSavepoint) result.failedDeleteTargets = [sourceAtSavepoint];
+    if (!result.ok && this.projection.policy?.some((d) => !this.projection.capabilities.schema.includes(d.capability) && result.detail.includes(d.field))) {
+      return {
+        ...result,
+        detail:
+          result.failedIndex === undefined ? 'Protected data' : encodeRejectReason('atomic_child_failed', 'atomic[' + result.failedIndex + ']:Protected data'),
+      };
+    }
+    return result;
+  }
+
+  private async execute(op: SyncOp, mid?: number, deletion?: DeleteCheck): Promise<OpResult> {
+    const parsed = parseOpName(op.name);
+    if (!parsed) return reject('invalid', 'op_version');
+    const { base } = parsed;
     const today = isDate(op.at?.date) ? op.at.date : undefined;
     if (!today && base !== 'noop' && base !== 'fx_fill') return reject('invalid', 'at.date');
     try {
-      const r = await this.dispatch(base, op, today!);
-      return r;
+      if (base === 'atomic') {
+        let children: ReturnType<typeof expandSyncMutations>;
+        try {
+          children = expandSyncMutations([{ mid: 1, op }]);
+        } catch {
+          return reject('invalid', 'invalid_atomic');
+        }
+        const sp = this.store.savepoint();
+        const groupDeletes = new Set<string>();
+        const pinPending = (start: number) => {
+          for (const [offset, child] of children.slice(start).entries()) {
+            const id = this.pinDelete(child.op, mid, start + offset)?.source;
+            if (id) groupDeletes.add(id);
+          }
+        };
+        const result = await executeCommand(this.store, this.generation, this.projection, op, today!, async () => {
+          for (const [idx, child] of children.entries()) {
+            const childSp = this.store.savepoint();
+            const r = await this.run(child.op, mid, idx, groupDeletes);
+            if (!r.ok) {
+              this.store.rollback(childSp);
+              pinPending(idx + 1);
+              return {
+                ok: false,
+                code: r.code,
+                detail: encodeRejectReason('atomic_child_failed', 'atomic[' + idx + ']:' + r.detail),
+                failedIndex: idx,
+              };
+            }
+          }
+          return OK;
+        });
+        if (!result.ok) {
+          // Receipt validation can reject a group before its first child.
+          if (result.failedIndex === undefined) pinPending(0);
+          this.store.rollback(sp);
+          result.failedDeleteTargets = [...groupDeletes].filter((id) => this.store.raw('methods', id) !== undefined);
+        }
+        return result;
+      }
+      if (['top_up', 'calibrate_balance', 'delete_method'].includes(base))
+        return await executeCommand(this.store, this.generation, this.projection, op, today!);
+      const targetKey = effectiveTarget(base, op, this.store);
+      const protocol = this.projection.capabilities.protocol;
+      const a = op.args;
+      if (base === 'update_payment_method' || (base === 'patch' && targetKey?.startsWith('method/'))) {
+        const fields = base === 'patch' ? op.fields : { ...(a?.set as object), ...('fallback_method' in (a ?? {}) ? { fallbackMethodId: true } : {}) };
+        if (!liftWrite('method/', undefined, fields, this.projection).ok) return lossy();
+      }
+      const legacyReplace =
+        base === 'replace' &&
+        op.doc != null &&
+        targetKey?.startsWith('method/') &&
+        (!protocol.includes('method.topUp.v1') || !protocol.includes('method.calibration.v1'));
+      const explicitBalance =
+        base === 'update_payment_method' &&
+        a &&
+        a.action !== 'create' &&
+        (a.balance !== undefined || (a.set && typeof a.set === 'object' && 'balance' in a.set));
+      const appending = base === 'update_payment_method' && a?.top_up && (a.top_up_action ?? 'add') === 'add' && !explicitBalance;
+      const before =
+        legacyReplace ||
+        appending ||
+        (base !== 'noop' && base !== 'import_ledger' && [...this.store.receipts.values()].some((r) => r.generation === this.generation && r.checkpoint_json))
+          ? await this.store.loadState()
+          : undefined;
+      const original = targetKey && (targetKey.startsWith('method/') || targetKey.startsWith('sub/')) ? this.canonical(targetKey) : undefined;
+      const prevDefaultMethod =
+        targetKey === 'kv/settings' && typeof this.settings().defaultMethodId === 'string' && this.settings().defaultMethodId
+          ? (this.settings().defaultMethodId as string)
+          : undefined;
+      const r = await this.dispatch(base, op, today!, legacyReplace ? before : undefined, deletion);
+      if (!r.ok) return r;
+      if (
+        prevDefaultMethod &&
+        !this.projection.capabilities.protocol.includes('method.delete.v1') &&
+        this.settings().defaultMethodId !== prevDefaultMethod &&
+        hasUnsupportedFields('method/' + prevDefaultMethod, this.canonical('method/' + prevDefaultMethod), this.projection)
+      )
+        return reject('invalid', encodeRejectReason('lossy_write', 'Protected method reference'));
+      if (original && targetKey) {
+        const lifted = liftWrite(targetKey, original, this.current(targetKey) ?? null, this.projection);
+        if (!lifted.ok) return lossy();
+        const k = splitKey(targetKey)!;
+        if (k.kind === 'sub' && lifted.doc && base !== 'replace') {
+          const blocked = this.protectedCascade(original as Subscription, lifted.doc as Subscription);
+          if (blocked) return blocked;
+        }
+        if (lifted.doc && (k.kind === 'method' || k.kind === 'sub') && norm(lifted.doc) !== norm(this.canonical(targetKey))) {
+          this.store.apply({
+            upserts: [{ table: k.kind === 'method' ? 'methods' : 'subscriptions', id: k.id, data: JSON.stringify(lifted.doc) }],
+            deletes: [],
+            kv: [],
+          });
+        }
+      }
+      if (before && original && targetKey?.startsWith('method/')) {
+        const old = original as PaymentMethod;
+        const next = this.canonical(targetKey) as PaymentMethod | undefined;
+        if (next && (appending || r.credit !== undefined)) {
+          const amount =
+            r.credit ?? verifyCredit(projectDoc(targetKey, old, this.projection) as PaymentMethod, this.current(targetKey) as PaymentMethod, before, today!);
+          if (amount !== undefined) {
+            if (!Number.isFinite(amount)) return staleCredit();
+            const result = await legacyCredit(before, this.store.receipts, this.generation, old, next, today!, amount, new Date().toISOString());
+            if (!result.ok) return result;
+            applyReceipts(this.store, result);
+            this.store.putReceipt(result.receipt!);
+            return OK;
+          }
+        }
+        // Explicit calibration also ends a same-value chain. Reconciliation handles changed anchors.
+        if (next && explicitBalance) {
+          for (const receipt of this.store.receipts.values()) {
+            if (receipt.generation !== this.generation || !receipt.checkpoint_json) continue;
+            let methodId: unknown;
+            try {
+              methodId = JSON.parse(receipt.checkpoint_json)?.methodId;
+            } catch {
+              return staleCredit();
+            }
+            if (methodId === old.id) this.store.putReceipt({ ...receipt, checkpoint_json: null });
+          }
+        }
+      }
+      return before ? await reconcileCredits(this.store, this.generation, before) : r;
     } catch (e) {
       if (e instanceof Error && e.constructor === Error) {
         // 工具的业务错误。「没有可改的字段」= 目标值已经达成
@@ -262,7 +619,7 @@ export class SyncExec {
     }
   }
 
-  private async dispatch(base: string, op: SyncOp, today: string): Promise<OpResult> {
+  private async dispatch(base: string, op: SyncOp, today: string, legacyState?: AppState, deletion?: DeleteCheck): Promise<DispatchResult> {
     switch (base) {
       case 'noop':
         return OK;
@@ -273,7 +630,7 @@ export class SyncExec {
       case 'delete':
         return this.remove(op, today);
       case 'replace':
-        return this.replace(op);
+        return this.replace(op, legacyState);
       case 'set_member':
         return this.setMember(op);
       case 'fx_fill':
@@ -281,13 +638,13 @@ export class SyncExec {
       case 'import_ledger':
         return this.importLedger(op);
       default:
-        return this.intent(base, op, today);
+        return this.intent(base, op, today, deletion);
     }
   }
 
   // —— 意图：现有 MCP 写工具（只限 SYNC_INTENTS） ——
 
-  private async intent(name: string, op: SyncOp, today: string): Promise<OpResult> {
+  private async intent(name: string, op: SyncOp, today: string, deletion?: DeleteCheck): Promise<OpResult> {
     const a = { ...op.args };
     if (name === 'update_settings') {
       const bad = privateSettingsArg(a);
@@ -295,33 +652,65 @@ export class SyncExec {
     }
     if (name === 'record_payment') a.allow_duplicate = true;
 
+    const creating = name === 'create_subscription' || (['update_payment_method', 'save_person', 'save_category'].includes(name) && a.action === 'create');
+    const target = typeof op.target === 'string' ? splitKey(op.target) : undefined;
+    if (creating && op.target !== undefined) {
+      if (name === 'save_person' || name === 'save_category') {
+        if (op.target !== (name === 'save_person' ? 'kv/people' : 'kv/settings')) return reject('invalid', name + ': target');
+      } else {
+        const kind = name === 'create_subscription' ? 'sub' : 'method';
+        if (target?.kind !== kind || (a.id !== undefined && a.id !== target.id)) return reject('invalid', name + ': target');
+        a.id = target.id;
+      }
+    }
+
     // 同 id 新建（sync-design 1.3）：未提供的键不比较；明确给 null 的按「没有」比较
-    const given = (o: Record<string, unknown>, k: string) => (k in o ? (o[k] ?? null) : undefined);
     if (name === 'create_subscription' && typeof a.id === 'string') {
       const cur = this.store.raw('subscriptions', a.id) as Subscription | undefined;
       if (cur) {
         const cyc = a.cycle as { unit?: string; every?: number } | undefined;
+        let methodId: string | null | undefined;
+        if ('method' in a) {
+          const st = await this.store.loadState();
+          try {
+            methodId = methodRef(st, a.method) ?? null;
+          } catch {
+            // A stored id can still match after its card has been removed.
+            methodId = String(a.method);
+          }
+        }
         return sameOrConflict(cur as unknown as Record<string, unknown>, {
           name: a.name,
           price: a.price,
           currency: a.currency,
           cycle: cyc ? { unit: cyc.unit, every: Math.max(1, Number(cyc.every ?? 1)) } : undefined,
           start: a.start ?? today,
-          methodId: given(a, 'method'),
+          methodId,
         });
       }
     }
     if (name === 'update_payment_method' && a.action === 'create' && typeof a.id === 'string') {
       const cur = this.store.raw('methods', a.id) as Record<string, unknown> | undefined;
       if (cur) {
-        const set = (a.set ?? {}) as Record<string, unknown>;
-        const balance = given(set, 'balance');
-        return sameOrConflict(cur, {
-          name: set.name,
-          kind: set.kind,
-          currency: set.currency,
+        validateToolInput(INTENT_TOOLS.get(name)!.inputSchema as Schema, { ...a, dry_run: undefined });
+        const set = (a.set ?? {}) as Partial<PaymentMethod>;
+        if (!set.name || !set.kind || !set.currency) return reject('invalid', 'set.name/kind/currency');
+        const fields = { name: typeof a.name === 'string' ? a.name : set.name, kind: set.kind, currency: set.currency };
+        const st = await this.store.loadState();
+        const proposed = { ...set, id: a.id, ...fields };
+        if ('fallback_method' in a) proposed.fallbackMethodId = methodRef(st, a.fallback_method);
+        for (const field of ['fee', 'points', 'fallbackMethodId'] as const) if (proposed[field] === null) delete proposed[field];
+        validateMethod(st, proposed);
+        const balance = a.balance !== undefined ? (a.balance as number) : 'balance' in set ? (set.balance ?? null) : undefined;
+        // A nested empty region can be stored literally. Compare both forms as cleared without rewriting the card.
+        return sameOrConflict(cur.region === '' ? { ...cur, region: null } : cur, {
+          ...fields,
+          fallbackMethodId: 'fallback_method' in a || 'fallbackMethodId' in set ? (proposed.fallbackMethodId ?? null) : undefined,
+          points: 'points' in set ? (proposed.points ?? null) : undefined,
+          fee: 'fee' in set ? (proposed.fee ?? null) : undefined,
+          region: typeof a.region === 'string' ? a.region || null : 'region' in set ? set.region || null : undefined,
           balance,
-          balanceAsOf: balance === undefined ? undefined : balance === null ? null : (set.balanceAsOf ?? today),
+          balanceAsOf: balance === undefined ? undefined : balance === null ? null : typeof set.balanceAsOf === 'string' ? set.balanceAsOf : today,
         });
       }
     }
@@ -333,8 +722,16 @@ export class SyncExec {
     // 目标已删：删除类视为达成，其余 target_deleted
     const deleting =
       name === 'delete_subscription' || (name === 'update_payment_method' && a.action === 'delete') || (name === 'save_person' && a.action === 'delete');
-    const creating = name === 'create_subscription' || a.action === 'create';
-    const target = op.target ? splitKey(op.target) : undefined;
+    if (deletion?.hasInto && typeof a.migrate_to === 'string' && !a.migrate_to.trim()) return reject('invalid', 'migrate_to');
+    if (!creating && op.target !== undefined && !deletion?.concurrentlyDeletedFixed) {
+      const ref = { ...op, target: undefined };
+      // Missing ids still follow the usual deleted-target rules. A name must resolve to the same id as the guard.
+      const resolved =
+        name === 'record_receivable' && a.person != null && String(a.person).trim()
+          ? 'sub/' + personTarget(await this.store.loadState(), a, today).subscription
+          : (effectiveTarget(name, ref, this.store) ?? effectiveTarget(name, ref));
+      if (resolved !== op.target) return reject('invalid', name + ': target');
+    }
     // 修改类意图缺定位或期望 → invalid，不按无保护写入执行（先于目标查找：缺保护本身就是错误请求）
     const guard = this.requiredGuard(name, a, op, target?.kind);
     if (guard) return guard;
@@ -342,6 +739,18 @@ export class SyncExec {
     if (!creating && target && (target.kind === 'sub' || target.kind === 'method')) {
       doc = this.current(op.target!) as Record<string, unknown> | undefined;
       if (!doc) return deleting ? OK : reject('target_deleted', op.target);
+    }
+    // Delete intents can name a record without a target. Check the actual tool
+    // target before the tool can change any subscription or default method.
+    if (deleting && name !== 'save_person') {
+      const st = await this.store.loadState();
+      const key = name === 'delete_subscription' ? 'sub/' + findSub(st, a.subscription, { exact: true }).id : 'method/' + methodRef(st, a.method);
+      if (op.target && op.target !== key) return reject('invalid', name + ': target');
+      if (!liftWrite(key, this.canonical(key), null, this.projection).ok) return lossy();
+      if (name === 'delete_subscription') {
+        const blocked = this.protectedCascade(this.canonical(key) as Subscription);
+        if (blocked) return blocked;
+      }
     }
     if (name === 'save_person' && !creating) {
       const id = String(a.person ?? '');
@@ -376,6 +785,14 @@ export class SyncExec {
     // 内层记录按内容定位（sync-design 4.3）：换算成工具认的序号；设备上的序号一律不用
     const located = await this.locateRecord(name, a, op, target?.id, today);
     if (located) return located;
+    if (name === 'update_payment_method' && deleting) {
+      const st = await this.store.loadState();
+      const id = methodRef(st, a.method);
+      if (!id || id !== deletion?.source) return reject('invalid', 'method');
+      const intoId = deletion.hasInto ? methodRef(st, a.migrate_to) : undefined;
+      if (deletion.hasInto && (!intoId || intoId !== deletion.into)) return reject('invalid', 'migrate_to');
+      return this.deleteCard(st, id, intoId);
+    }
     return this.tool(name, a, today);
   }
 
@@ -398,7 +815,9 @@ export class SyncExec {
       const want =
         name === 'update_payment_method' ? 'method' : name === 'save_category' || name === 'update_settings' ? 'kv' : name === 'save_person' ? 'kv' : 'sub';
       const ref = want === 'method' ? a.method : want === 'kv' ? (name === 'save_person' ? 'people' : 'settings') : a.subscription;
-      if (kind !== want || !op.target || ref !== splitKey(op.target)?.id) return reject('invalid', `${name}: target`);
+      const id = op.target && splitKey(op.target)?.id;
+      if (kind !== want || !id || (ref !== id && !(want === 'method' && typeof ref === 'string' && ref.trim() === id)))
+        return reject('invalid', `${name}: target`);
       if (name === 'record_receivable' && a.person != null) return reject('invalid', `${name}: person`);
     }
     if (need?.length) {
@@ -495,7 +914,11 @@ export class SyncExec {
     };
     if (name === 'record_payment' || name === 'delete_payment') {
       if (name === 'record_payment' && a.replace == null) return undefined;
-      const s = st.subscriptions.find((x) => x.id === id);
+      const s = projectDoc(
+        'sub/' + id,
+        st.subscriptions.find((x) => x.id === id),
+        this.projection,
+      ) as Subscription | undefined;
       if (!s) return reject('target_deleted', `sub/${id}`);
       const phase = isDate(a.phase) ? a.phase : undefined;
       const i = pick(paymentsOn(s, today, l.date, phase, st.subscriptions), 'payment');
@@ -506,7 +929,11 @@ export class SyncExec {
     }
     if (name === 'record_transfer') {
       if (a.replace == null && a.delete == null) return undefined;
-      const s = st.subscriptions.find((x) => x.id === id);
+      const s = projectDoc(
+        'sub/' + id,
+        st.subscriptions.find((x) => x.id === id),
+        this.projection,
+      ) as Subscription | undefined;
       if (!s) return reject('target_deleted', `sub/${id}`);
       const i = pick(
         (s.transfers ?? []).filter((x) => x.date === l.date),
@@ -521,8 +948,9 @@ export class SyncExec {
       if (!m) return reject('target_deleted', `method/${id}`);
       const tops = m.topUps ?? [];
       const sameDay = tops.map((x, k) => [x, k] as const).filter(([x]) => x.date === l.date);
+      const visible = projectDoc('method/' + id, m, this.projection) as PaymentMethod;
       const i = pick(
-        sameDay.map(([x]) => x),
+        sameDay.map(([, i]) => visible.topUps![i]),
         'top_up',
       );
       if (typeof i !== 'number') return i;
@@ -540,7 +968,7 @@ export class SyncExec {
     const table = k.kind === 'sub' ? PATCH_FIELDS.sub : k.kind === 'method' ? PATCH_FIELDS.method : k.kind === 'kv' && k.id === 'settings' ? null : undefined;
     if (table === undefined) return reject('invalid', `patch ${op.target}`);
     const bad = Object.keys(op.fields).find((f) => (table ? !(f in table) : !isSyncedSetting(f)));
-    if (bad) return reject('invalid', `patch field ${bad}`);
+    if (bad) return reject('invalid', 'patch field');
     if (table) {
       const noClear = Object.entries(op.fields).find(
         ([f, c]) => c && typeof c === 'object' && (c as { to?: unknown }).to === null && !(NULLABLE as Record<string, readonly string[]>)[k.kind].includes(f),
@@ -569,6 +997,8 @@ export class SyncExec {
   private async create(op: SyncOp, today: string): Promise<OpResult> {
     const k = op.target ? splitKey(op.target) : undefined;
     if (!k || k.kind === 'fx' || !op.doc || typeof op.doc !== 'object') return reject('invalid', 'create target/doc');
+    const lifted = liftWrite(op.target!, this.canonical(op.target!), op.doc, this.projection);
+    if (!lifted.ok) return lossy();
     const doc = op.doc as Record<string, unknown>;
     if (k.kind !== 'kv' && doc.id !== k.id) return reject('invalid', 'create: doc.id');
     const cur = this.current(op.target!);
@@ -578,7 +1008,7 @@ export class SyncExec {
       return this.writeDoc(k.kind, k.id, doc, today);
     }
     if (cur !== undefined) return norm(withoutStamp(cur)) === norm(withoutStamp(doc)) ? OK : reject('id_conflict', op.target!);
-    return this.writeDoc(k.kind, k.id, doc, today);
+    return this.writeDoc(k.kind, k.id, lifted.doc, today);
   }
 
   /** 整条写入一个对象：订阅走 prepareSubWrite，支付方式走 validateMethod，人员走 save_person 同一校验，设置只覆盖白名单字段 */
@@ -615,35 +1045,55 @@ export class SyncExec {
     const k = op.target ? splitKey(op.target) : undefined;
     if (!k || (k.kind !== 'sub' && k.kind !== 'method')) return reject('invalid', `delete ${op.target}`);
     if (this.current(op.target!) === undefined) return OK;
-    if (k.kind === 'sub') return this.tool('delete_subscription', { subscription: k.id }, today);
-    if (op.into && this.store.raw('methods', op.into) === undefined) return reject('target_deleted', `method/${op.into}`);
-    if (op.clear && !op.into) {
-      // 与网页 DELETE /api/methods/:id?clear 相同：引用清空为「未指定」
-      const st = await this.store.loadState();
-      const r = deleteMethodData(st, k.id, null);
-      await this.store.saveLedgerEdit({ settings: r.settings, subscriptions: r.subscriptions, methods: [] }, [k.id]);
-      return OK;
+    if (!liftWrite(op.target!, this.canonical(op.target!), null, this.projection).ok) return lossy();
+    if (k.kind === 'sub') {
+      const blocked = this.protectedCascade(this.canonical(op.target!) as Subscription);
+      return blocked ?? this.tool('delete_subscription', { subscription: k.id }, today);
     }
-    return this.tool('update_payment_method', { action: 'delete', method: k.id, ...(op.into ? { migrate_to: op.into } : {}) }, today);
+    if (op.into && this.store.raw('methods', op.into) === undefined) return reject('target_deleted', `method/${op.into}`);
+    return this.deleteCard(await this.store.loadState(), k.id, op.into || (op.clear ? null : undefined));
+  }
+
+  private async deleteCard(st: AppState, id: string, into?: string | null): Promise<OpResult> {
+    if (hiddenFallbackReference(st, id, this.projection)) return lossy();
+    const result = deleteMethodData(st, id, into);
+    const subscriptions = liftMethodCascade(st, id, result.subscriptions, this.projection);
+    if (!subscriptions) return lossy();
+    await this.store.saveLedgerEdit({ settings: result.settings, subscriptions, methods: result.methods }, [id]);
+    return OK;
   }
 
   // —— replace@1：受期望哈希保护的整条替换 ——
 
-  private async replace(op: SyncOp): Promise<OpResult> {
+  private async replace(op: SyncOp, legacyState?: AppState): Promise<DispatchResult> {
     const k = op.target ? splitKey(op.target) : undefined;
     if (!k || k.kind === 'fx' || op.doc === undefined) return reject('invalid', 'replace target/doc');
     if (op.expect !== null && !(op.expect && typeof (op.expect as { hash?: unknown }).hash === 'string')) return reject('invalid', 'replace expect');
     const cur = this.current(op.target!);
     const want = op.expect === null ? null : (op.expect as { hash: string }).hash;
-    const have = cur === undefined ? null : await contentHash(cur);
+    const have = cur === undefined ? null : await projectedHash(op.target!, this.canonical(op.target!), this.projection);
     if (have !== want) return reject('expect_failed', `replace ${op.target}`);
+    const lifted = liftWrite(op.target!, this.canonical(op.target!), op.doc, this.projection);
+    if (!lifted.ok) return lossy();
     if (op.doc === null) {
       // 期望相符的删除：等同 delete@1
       return cur === undefined ? OK : this.remove({ ...op, name: 'delete@1' }, op.at!.date!);
     }
-    if (cur !== undefined && norm(cur) === norm(k.kind === 'kv' && k.id === 'settings' ? projectSettings(op.doc as Record<string, unknown>) : op.doc))
-      return OK;
-    return this.writeDoc(k.kind, k.id, op.doc, op.at!.date!);
+    if (cur !== undefined && norm(cur) === norm(projectDoc(op.target!, lifted.doc, this.projection))) return OK;
+    if (k.kind === 'sub' && cur) {
+      const blocked = this.protectedCascade(this.canonical(op.target!) as Subscription, lifted.doc as Subscription);
+      if (blocked) return blocked;
+    }
+    if (k.kind === 'method' && cur && legacyState) {
+      const projected = projectDoc(op.target!, lifted.doc, this.projection) as PaymentMethod;
+      const credit = verifyCredit(cur as PaymentMethod, projected, legacyState, op.at!.date!);
+      if (credit !== undefined) {
+        if (!Number.isFinite(credit)) return staleCredit();
+        const result = await this.writeDoc(k.kind, k.id, lifted.doc, op.at!.date!);
+        return result.ok ? { ok: true, credit } : result;
+      }
+    }
+    return this.writeDoc(k.kind, k.id, lifted.doc, op.at!.date!);
   }
 
   // —— set_member@1：集合字段加减成员（publicHidden） ——
@@ -693,6 +1143,17 @@ export class SyncExec {
         fx.push([k.id, (d.rates ?? doc) as Record<string, number>, typeof d.source === 'string' ? d.source : 'import']);
       }
     }
+    const st = await this.store.loadState();
+    const current = inspectLedgerRequirements(st, this.projection.policy);
+    const incoming = inspectLedgerRequirements({ subscriptions: subs, methods }, this.projection.policy);
+    if (
+      !checkWholeLedgerCapability(current, incoming, this.projection.capabilities, SERVER_CAPABILITIES) ||
+      ledgerHasUnsupportedFields(st, this.projection) ||
+      ledgerHasUnsupportedFields({ subscriptions: subs, methods }, this.projection)
+    )
+      return reject('invalid', encodeRejectReason('ledger_requires_newer_client'));
+    if (new Set(methods.map((m) => m.id)).size !== methods.length) return reject('invalid', 'duplicate method');
+    for (const m of methods) if (m.fee !== undefined || m.points !== undefined || m.fallbackMethodId !== undefined) validateMethod({ ...st, methods }, m);
     // 设备副本一条订阅都没有、服务器却有：多半是设备读取失败或误操作，拒绝整本替换，不让服务器账本被清空
     if (!subs.length && this.store.ids('subscriptions').length) return reject('invalid', 'import_ledger: device copy has no subscriptions');
     const priv = Object.fromEntries(Object.entries(this.settings()).filter(([f]) => !isSyncedSetting(f)));

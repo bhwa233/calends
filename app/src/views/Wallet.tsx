@@ -1,3 +1,4 @@
+import { methodEditConflict, withoutTopUp } from '../ledger-writes.ts';
 import { missingMethods } from '../../../shared/payment-methods.ts';
 import { ConfirmButton } from '../components/ConfirmButton.tsx';
 import { formatTotal, sumTotals, totalNote } from '../../../shared/fx-total.ts';
@@ -11,6 +12,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   activePhases,
+  projectedMonthlyDrain,
+  fallbackTarget,
+  subscriptionsViaMethod,
+  fromPoints,
+  toPoints,
   addDays,
   currentPhase,
   currentPrice,
@@ -26,7 +32,7 @@ import {
   isStopped,
 } from '../../../shared/billing.ts';
 import { bundleView } from '../../../shared/bundle.ts';
-import { flow, cnDate, cnDateAuto, cnDateFull, money, relDays } from '../../../shared/format.ts';
+import { formatMethodAmount, formatMethodFlow, flow, cnDate, cnDateAuto, cnDateFull, money, relDays } from '../../../shared/format.ts';
 import { toBaseAt } from '../../../shared/fx.ts';
 import { intlLocale } from '../../../shared/i18n.ts';
 import { BALANCE_KINDS, type AppState, type CardNetwork, type MethodKind, type PaymentMethod, type Subscription, type TopUp } from '../../../shared/types.ts';
@@ -38,7 +44,7 @@ import { Sheet } from '../components/overlays.tsx';
 import { Icon } from '../components/icons.tsx';
 import { MethodMark, NetworkMark, SubIcon } from '../components/marks.tsx';
 import { bankOf, brandOf, domainOf, KIND_BG, KIND_LABEL, liveSubs, methodName, NETWORKS } from '../derive.ts';
-import { deleteMethod, getState, mergeEdits, reorderMethods, saveMethod, today } from '../store.ts';
+import { deleteMethod, getState, mergeEdits, reorderMethods, saveMethod, today, useStore } from '../store.ts';
 import { run } from '../toast.ts';
 import { compressLogo } from '../handoff.ts';
 import { useRemoteImagePaste } from '../remote-icon.ts';
@@ -46,7 +52,7 @@ import { IconStudioSheet } from '../components/IconStudioSheet.tsx';
 import type { StudioInput } from '../icon-studio.ts';
 import type { IconFormatState } from '../../../shared/icon-format.ts';
 import { faviconOf, isImageIcon } from '../../../shared/icon.ts';
-import { methodReferences } from '../../../shared/ledger-edit.ts';
+import { methodReferences, POINTS_KINDS } from '../../../shared/ledger-edit.ts';
 import { go } from '../router.ts';
 import { BANKS } from '../../../shared/banks.ts';
 import { CurrencySelect, CurrencyTag, Picker, RegionSelect } from '../components/Picker.tsx';
@@ -58,10 +64,11 @@ function RunwayCard({ r, today, state, flat, detailsOnly }: { r: Runway; today: 
   // 大字 / 小字金额跟随显示货币设置
   const pair = useMoneyPair(state);
   const m = r.method;
-  const daysLeft = r.runsOutOn ? diffDays(today, r.runsOutOn) : Infinity;
-  const pct = r.incomplete || r.monthlyDrain <= 0 ? 0 : Math.min(100, (Math.min(daysLeft, 365) / 365) * 100);
+  const until = r.runsOutOn ?? r.fallbackSwitch?.date;
+  const daysLeft = until ? diffDays(today, until) : Infinity;
+  const pct = r.incomplete || (r.monthlyDrain <= 0 && !r.fallbackSwitch) ? 0 : Math.min(100, (Math.min(daysLeft, 365) / 365) * 100);
   const tone = daysLeft <= 7 ? 'out' : daysLeft <= (m.lowRunwayDays ?? 30) ? 'low' : '';
-  const bal = pair(r.current, m.currency, { plain: true });
+  const bal = m.points ? { main: formatMethodAmount(r.current, m), alt: money(r.current, m.currency) } : pair(r.current, m.currency, { plain: true });
   const body = (
     <div className="runway">
       <div className="rw-top">
@@ -70,7 +77,12 @@ function RunwayCard({ r, today, state, flat, detailsOnly }: { r: Runway; today: 
           <div style={{ fontWeight: 600 }}>{m.name}</div>
           {!detailsOnly && (
             <div className="muted" style={{ fontSize: 'var(--fs-1)' }}>
-              {t('wallet.runway.drain', { amount: formatTotal(r.partial.monthlyDrain, m.currency, { direction: -1, compact: true }) })}
+              {t('wallet.runway.drain', {
+                amount:
+                  m.points && !r.partial.monthlyDrain.incomplete
+                    ? formatMethodFlow(-r.monthlyDrain, m)
+                    : formatTotal(r.partial.monthlyDrain, m.currency, { direction: -1, compact: true }),
+              })}
             </div>
           )}
         </div>
@@ -99,6 +111,12 @@ function RunwayCard({ r, today, state, flat, detailsOnly }: { r: Runway; today: 
         {/* 缺汇率时月消耗、余额推演算不出：说明不完整，不说「够用」 */}
         {r.incomplete ? (
           totalNote(r.partial.topUp12m)
+        ) : r.fallbackSwitch && !r.shortfall ? (
+          t('wallet.chain.switch', {
+            date: cnDateAuto(r.fallbackSwitch.date, today),
+            name: fallbackTarget(m, state.methods)?.name ?? '',
+            amount: formatMethodAmount(r.fallbackSwitch.beforeSwitch, m),
+          })
         ) : r.monthlyDrain <= 0 && !r.shortfall ? (
           t('wallet.runway.noSubs')
         ) : r.shortfall && r.coveredCharges === 0 ? (
@@ -107,8 +125,9 @@ function RunwayCard({ r, today, state, flat, detailsOnly }: { r: Runway; today: 
               date: <b>{cnDateAuto(r.shortfall.date, today)}</b>,
               rel: relDays(daysLeft),
               name: r.shortfall.sub.name,
-              amount: money(r.shortfall.amount, r.shortfall.currency),
-              topup: <b>{money(r.topUp12m, m.currency, { compact: true })}</b>,
+              amount:
+                m.points && r.shortfall.currency === m.currency ? formatMethodAmount(r.shortfall.amount, m) : money(r.shortfall.amount, r.shortfall.currency),
+              topup: <b>{m.points ? formatMethodAmount(r.topUp12m, m) : money(r.topUp12m, m.currency, { compact: true })}</b>,
             })}
           </>
         ) : r.shortfall && r.topUp12m > 0 ? (
@@ -118,7 +137,7 @@ function RunwayCard({ r, today, state, flat, detailsOnly }: { r: Runway; today: 
               date: <b>{cnDateAuto(r.shortfall.date, today)}</b>,
               rel: relDays(daysLeft),
               name: r.shortfall.sub.name,
-              topup: <b>{money(r.topUp12m, m.currency, { compact: true })}</b>,
+              topup: <b>{m.points ? formatMethodAmount(r.topUp12m, m) : money(r.topUp12m, m.currency, { compact: true })}</b>,
             })}
           </>
         ) : (
@@ -139,7 +158,7 @@ function projFoot(r: Runway, m: PaymentMethod): string | undefined {
   // 列表截断在不足那一期之前（如余额到期后才断供）时，不能说「之后都不够扣」
   const rows = projRows(r);
   if (!r.shortfall || !(rows[rows.length - 1]?.balanceAfter < 0)) return undefined;
-  return t('wallet.runway.projFoot', { amount: money(r.topUp12m, m.currency, { compact: true }) });
+  return t('wallet.runway.projFoot', { amount: m.points ? formatMethodAmount(r.topUp12m, m) : money(r.topUp12m, m.currency, { compact: true }) });
 }
 
 /** 这张卡正在付的订阅：按当前阶段归属（换区后新旧两段并行时，两张卡各算各的）；代付的钱不算我的支出。卡面与卡片详情同一口径 */
@@ -156,17 +175,15 @@ function cardHint(m: PaymentMethod, r: Runway | undefined): string {
     return r.coveredCharges ? t('wallet.card.periodsLeft', { count: r.coveredCharges }) : t('wallet.card.low');
   }
   if (m.last4) return `•••• ${m.last4}`;
-  return BALANCE_KINDS.includes(m.kind) ? t('wallet.card.noBalance') : '';
+  return BALANCE_KINDS.includes(m.kind) || Boolean(m.points) ? t('wallet.card.noBalance') : '';
 }
 
 /** 可拖动排序的卡片：拖起时放大、加深阴影，其余卡片让位 */
 function SortableCard({ m, onOpen, children }: { m: PaymentMethod; onOpen: () => void; children: React.ReactNode }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: m.id });
   return (
-    <button
-      ref={setNodeRef as (el: HTMLButtonElement | null) => void}
-      {...(attributes as unknown as Record<string, unknown>)}
-      {...(listeners as Record<string, unknown>)}
+    <div
+      ref={setNodeRef}
       className={`paycard ${faceClass(m)} ${isDragging ? 'lifted' : ''}`}
       // 拖动排序使用独立的 translate 属性
       style={
@@ -176,7 +193,6 @@ function SortableCard({ m, onOpen, children }: { m: PaymentMethod; onOpen: () =>
           '--sort-t': transition ? transition.replace('transform', 'translate') : 'translate 0s',
         } as Record<string, string>
       }
-      onClick={onOpen}
       onMouseMove={(e) => {
         // 光泽跟着鼠标走，卡片朝鼠标方向轻微倾斜（最多 4°），像拿在手里转一下
         if (isDragging) return;
@@ -195,8 +211,9 @@ function SortableCard({ m, onOpen, children }: { m: PaymentMethod; onOpen: () =>
         el.style.setProperty('--ry', '0deg');
       }}
     >
+      <button type="button" className="pc-open" aria-label={m.name} {...attributes} {...listeners} onClick={onOpen} />
       {children}
-    </button>
+    </div>
   );
 }
 
@@ -206,6 +223,8 @@ export function Wallet({ state, today, onOpen }: { state: AppState; today: strin
   const [open, setOpen] = useState<string | null>(null);
   const ro = !!state.readonly;
   const live = liveSubs(state, today);
+  const runways = useMemo(() => new Map(state.methods.map((m) => [m.id, runwayFor(m, state, today)])), [state, today]);
+  const visibleRunways = [...runways.values()].filter((r): r is Runway => !!r && (!!r.fallbackSwitch || !!r.shortfall || r.monthlyDrain > 0 || r.incomplete));
   const unassigned = useMemo(() => missingMethods(state, today), [state, today]);
   const sharedCount = state.subscriptions.filter((s) => s.share).length;
   const opened = state.methods.find((m) => m.id === open);
@@ -254,28 +273,57 @@ export function Wallet({ state, today, onOpen }: { state: AppState; today: strin
             <SortableContext items={state.methods.map((m) => m.id)} strategy={rectSortingStrategy} disabled={ro}>
               <div className={`wallet-grid ${dragging ? 'dragging' : ''}`}>
                 {state.methods.map((m) => {
+                  const fallback = fallbackTarget(m, state.methods);
                   const liveHere = live.filter((s) => paysWith(s, m, today));
-                  const r = runwayFor(m, state, today);
+                  const subsLabel = t('wallet.card.subs', { count: liveHere.length });
+                  const r = runways.get(m.id);
                   // 卡面角上写着卡的币种，没设余额的卡每月支出也按卡的币种写，与设了余额的卡一致
-                  const monthly = sumTotals(liveHere.map((s) => monthlyTotal(state, s, today, m.id, false, m.currency)));
+                  const monthly =
+                    r?.partial.monthlyDrain ??
+                    projectedMonthlyDrain(m, state, today) ??
+                    sumTotals(liveHere.map((s) => monthlyTotal(state, s, today, m.id, false, m.currency)));
                   return (
                     <SortableCard key={m.id} m={m} onOpen={() => setOpen(m.id)}>
                       <CardFace
                         m={m}
                         // 设了余额的账户主数字是余额，右下是每月扣多少、还能扣几期；没有余额的卡主数字是每月支出
-                        label={r ? t('wallet.card.balance') : t('wallet.card.monthlySpend')}
-                        value={r ? <FxAmount plain total={r.partial.current} ccy={m.currency} /> : <FxAmount total={monthly} direction={-1} ccy={m.currency} />}
+                        label={r ? (m.points ? money(r.current, m.currency) : t('wallet.card.balance')) : t('wallet.card.monthlySpend')}
+                        value={
+                          r ? (
+                            m.points && !r.partial.current.incomplete ? (
+                              <span className="pc-points">{formatMethodAmount(r.current, m)}</span>
+                            ) : (
+                              <FxAmount plain total={r.partial.current} ccy={m.currency} />
+                            )
+                          ) : m.points && !monthly.incomplete ? (
+                            <span className="pc-points">{formatMethodFlow(-monthly.value, m)}</span>
+                          ) : (
+                            <FxAmount total={monthly} direction={-1} ccy={m.currency} />
+                          )
+                        }
                         right={
                           r && r.monthlyDrain > 0
-                            ? t('wallet.runway.drain', { amount: formatTotal(r.partial.monthlyDrain, m.currency, { direction: -1, compact: true }) })
-                            : t('wallet.card.subs', { count: liveHere.length })
+                            ? t('wallet.runway.drain', {
+                                amount:
+                                  m.points && !r.partial.monthlyDrain.incomplete
+                                    ? formatMethodFlow(-r.monthlyDrain, m)
+                                    : formatTotal(r.partial.monthlyDrain, m.currency, { direction: -1, compact: true }),
+                              })
+                            : subsLabel
                         }
                         rightSub={
-                          !r && monthly.incomplete
-                            ? totalNote(monthly)
-                            : r && r.monthlyDrain > 0
-                              ? t('wallet.card.subs', { count: liveHere.length })
-                              : cardHint(m, r)
+                          fallback ? (
+                            <button type="button" className="pc-fallback" onClick={() => setOpen(fallback.id)} title={fallback.name}>
+                              {'-> '}
+                              {fallback.name}
+                            </button>
+                          ) : !r && monthly.incomplete ? (
+                            totalNote(monthly)
+                          ) : r && r.monthlyDrain > 0 ? (
+                            subsLabel
+                          ) : (
+                            cardHint(m, r)
+                          )
                         }
                       />
                     </SortableCard>
@@ -294,19 +342,13 @@ export function Wallet({ state, today, onOpen }: { state: AppState; today: strin
         )}
 
         {/* 只列有关联计费订阅的余额；空着的账户（比如还没用上的美国区）不占位置 */}
-        {state.methods.some((m) => {
-          const drain = runwayFor(m, state, today)?.monthlyDrain ?? 0;
-          return drain > 0 || !Number.isFinite(drain);
-        }) && (
+        {visibleRunways.length > 0 && (
           <Group title={t('wallet.runwayGroup')}>
-            {state.methods
-              .map((m) => runwayFor(m, state, today))
-              .filter((r): r is NonNullable<typeof r> => r != null && (r.monthlyDrain > 0 || !Number.isFinite(r.monthlyDrain)))
-              .map((r) => (
-                <div key={r.method.id} className="cell" style={{ display: 'block', padding: '14px 16px' }}>
-                  <RunwayCard r={r} today={today} state={state} flat detailsOnly />
-                </div>
-              ))}
+            {visibleRunways.map((r) => (
+              <div key={r.method.id} className="cell" style={{ display: 'block', padding: '14px 16px' }}>
+                <RunwayCard r={r} today={today} state={state} flat detailsOnly />
+              </div>
+            ))}
           </Group>
         )}
 
@@ -356,7 +398,9 @@ export function Wallet({ state, today, onOpen }: { state: AppState; today: strin
 
       {opened && (
         <MethodSheet
+          key={opened.id}
           m={opened}
+          onMethod={setOpen}
           state={state}
           today={today}
           onClose={() => setOpen(null)}
@@ -376,6 +420,7 @@ export function Wallet({ state, today, onOpen }: { state: AppState; today: strin
 
 function MethodSheet({
   m,
+  onMethod,
   state,
   today,
   onClose,
@@ -388,10 +433,14 @@ function MethodSheet({
   today: string;
   onClose: () => void;
   onEdit: () => void;
+  onMethod: (id: string) => void;
   onTopup: (current: number) => void;
   onOpen: (s: Subscription) => void;
 }) {
   const r = runwayFor(m, state, today);
+  const fallback = fallbackTarget(m, state.methods);
+  const bound = state.methods.filter((x) => x.fallbackMethodId === m.id);
+  const indirect = subscriptionsViaMethod(state, m.id, today);
   // 关联订阅：还在用的（含买断）在前，已退订、被停用的排到后面；同组内保持原有顺序
   const stopped = (s: Subscription) => isStopped(effectiveStatus(bundleView(s, state.subscriptions), today));
   const subs = state.subscriptions.filter((s) => s.methodId === m.id).sort((a, b) => Number(stopped(a)) - Number(stopped(b)));
@@ -407,12 +456,12 @@ function MethodSheet({
             <IconButton onClick={onEdit} title={t('wallet.sheet.edit')} aria-label={t('wallet.sheet.edit')}>
               <Icon name="edit" />
             </IconButton>
-            {m.url && !BALANCE_KINDS.includes(m.kind) && (
+            {m.url && !BALANCE_KINDS.includes(m.kind) && !m.points && (
               <a className="icon-btn" href={m.url} target="_blank" rel="noreferrer" title={t('wallet.sheet.site')} aria-label={t('wallet.sheet.site')}>
                 <Icon name="link" />
               </a>
             )}
-            {(r || BALANCE_KINDS.includes(m.kind)) && (
+            {(r || BALANCE_KINDS.includes(m.kind) || Boolean(m.points)) && (
               <IconButton
                 className="accent"
                 onClick={() => onTopup(r?.current ?? 0)}
@@ -432,10 +481,50 @@ function MethodSheet({
             <RunwayCard r={r} today={today} state={state} flat />
           </div>
         )}
+        {fallback && (
+          <Group>
+            <Cell label={t('wallet.chain.fallback')} onClick={() => onMethod(fallback.id)}>
+              <MethodMark m={fallback} size={20} />
+              {'-> '}
+              {fallback.name}
+            </Cell>
+          </Group>
+        )}
+        {bound.length > 0 && (
+          <Group title={t('wallet.chain.bound')}>
+            {bound.map((x) => (
+              <Cell key={x.id} label={x.name} onClick={() => onMethod(x.id)}>
+                <MethodMark m={x} size={22} />
+              </Cell>
+            ))}
+          </Group>
+        )}
+        {indirect.length > 0 && (
+          <Group title={t('wallet.chain.indirect')}>
+            {indirect.map((s) => (
+              <Cell
+                key={s.id}
+                label={
+                  <span className="row">
+                    <SubIcon sub={s} size={24} />
+                    {s.name}
+                  </span>
+                }
+                onClick={() => onOpen(s)}
+              >
+                {bound.find((x) => paysWith(s, x, today))?.name}
+              </Cell>
+            ))}
+          </Group>
+        )}
         {r && liveExpiry(m, today) && (
           <Group>
             <Cell label={t('wallet.editor.expires')}>{cnDateAuto(m.balanceExpires!, today)}</Cell>
-            {r.expiring && <Cell label={t('wallet.sheet.forfeit')}>{money(r.expiring.amount, m.currency, { compact: true })}</Cell>}
+            {r.expiring && (
+              <Cell label={t('wallet.sheet.forfeit')}>
+                {m.points ? formatMethodAmount(r.expiring.amount, m) : money(r.expiring.amount, m.currency, { compact: true })}
+              </Cell>
+            )}
           </Group>
         )}
         {r && r.upcoming.length > 0 && (
@@ -454,13 +543,19 @@ function MethodSheet({
                 }
                 onClick={() => onOpen(state.subscriptions.find((x) => x.id === c.sub.id) ?? c.sub)}
               >
-                <span className={c.amountInMethod < 0 ? 'green' : undefined}>{formatTotal(c.partial, m.currency, { direction: -1, compact: true })}</span>
+                <span className={c.amountInMethod < 0 ? 'green' : undefined}>
+                  {m.points && !c.partial.incomplete
+                    ? formatMethodFlow(-c.amountInMethod, m)
+                    : formatTotal(c.partial, m.currency, { direction: -1, compact: true })}
+                </span>
                 {/* 两个金额并排时写明右边是扣后余额，手机上也分得清 */}
                 <b style={{ color: c.balanceAfter < 0 ? 'var(--red)' : 'var(--label)', fontWeight: 600, minWidth: 80 }}>
                   <small className="soft" style={{ fontSize: 'var(--fs-1)', fontWeight: 400 }}>
                     {t('wallet.card.balance')}
                   </small>{' '}
-                  {formatTotal(c.balancePartial, m.currency, { compact: true })}
+                  {m.points && !c.balancePartial.incomplete
+                    ? formatMethodAmount(c.balanceAfter, m)
+                    : formatTotal(c.balancePartial, m.currency, { compact: true })}
                 </b>
               </Cell>
             ))}
@@ -483,9 +578,11 @@ function MethodSheet({
               {(() => {
                 const vs = bundleView(s, state.subscriptions);
                 const cur = currentPhase(vs, today);
+                const p = currentPrice(vs, today);
                 return (
                   <>
-                    {money(currentPrice(vs, today), cur.currency)} <span className="copy-gap" aria-hidden="true" /> {cycleLabel(cur.cycle)}
+                    {m.points && cur.currency === m.currency ? formatMethodAmount(p, m) : money(p, cur.currency)}{' '}
+                    <span className="copy-gap" aria-hidden="true" /> {cycleLabel(cur.cycle)}
                   </>
                 );
               })()}
@@ -511,6 +608,7 @@ function MethodSheet({
 /** 校准前说清楚：校准后已扣了多少，近几天还有哪笔要从这个余额扣 */
 function calibrationNote(after: Runway | undefined, m: PaymentMethod, today: string, included: Runway['dueToday'] = []) {
   if (!after) return undefined;
+  const fmt = (n: number) => (m.points ? formatMethodAmount(n, m) : money(n, m.currency));
   const notes: string[] = [];
   // 已过期作废的钱不算「已扣」，单独写出来，校准值 = 已扣 + 作废 + 现在
   const gone = after.expiring && after.expiring.date < today ? after.expiring : undefined;
@@ -518,19 +616,19 @@ function calibrationNote(after: Runway | undefined, m: PaymentMethod, today: str
   if (gone)
     notes.push(
       t('wallet.editor.spentForfeit', {
-        spent: money(Math.max(0, spent), m.currency),
+        spent: fmt(Math.max(0, spent)),
         date: cnDateAuto(gone.date, today),
-        forfeit: money(gone.amount, m.currency),
-        current: money(after.current, m.currency),
+        forfeit: fmt(gone.amount),
+        current: fmt(after.current),
       }),
     );
-  else if (spent > 0.005) notes.push(t('wallet.editor.spentSince', { spent: money(spent, m.currency), current: money(after.current, m.currency) }));
+  else if (spent > 0.005) notes.push(t('wallet.editor.spentSince', { spent: fmt(spent), current: fmt(after.current) }));
   const includedTotal = included.reduce((a, c) => a + c.amountInMethod, 0);
   if (included.length && Number.isFinite(includedTotal))
     notes.push(
       t('wallet.editor.todayIncluded', {
         name: new Intl.ListFormat(intlLocale()).format(included.map((c) => c.sub.name)),
-        amount: money(includedTotal, m.currency),
+        amount: fmt(includedTotal),
       }),
     );
   const next = after.forecast.find((c) => !c.kind && c.amountInMethod > 0);
@@ -539,8 +637,8 @@ function calibrationNote(after: Runway | undefined, m: PaymentMethod, today: str
       t('wallet.editor.nextCharge', {
         date: cnDateAuto(next.date, today),
         name: next.sub.name,
-        amount: money(next.amountInMethod, m.currency),
-        after: money(next.balanceAfter, m.currency),
+        amount: fmt(next.amountInMethod),
+        after: fmt(next.balanceAfter),
       }),
     );
   return notes.length ? notes.join(' ') : undefined;
@@ -551,44 +649,73 @@ const dueTodayOf = (m: PaymentMethod, balance: number, state: AppState, today: s
   runwayFor({ ...m, balance, balanceAsOf: addDays(today, -1) }, state, today)?.dueToday;
 
 function TopupSheet({ m, current, today, onClose }: { m: PaymentMethod; current: number; today: string; onClose: () => void }) {
-  const state = getState();
-  const [mode, setMode] = useState<'add' | 'set'>(m.balance == null || !Number.isFinite(current) ? 'set' : 'add');
+  const state = useStore().state!;
+  const live = state.methods.find((x) => x.id === m.id) ?? m;
+  const hasBalance = live.balance != null;
+  const liveCurrent = hasBalance ? (runwayFor(live, state, today)?.current ?? NaN) : NaN;
+  // Render the card labels and estimate from the same snapshot as the command.
+  m = live;
+  current = liveCurrent;
+  const [mode, setMode] = useState<'add' | 'set'>(hasBalance ? 'add' : 'set');
+  const points = live.points;
+  const currentBasis = JSON.stringify([hasBalance, live.currency, live.points]);
+  const [draftBasis, setDraftBasis] = useState(currentBasis);
   const [val, setVal] = useState('');
   const [date, setDate] = useState(today);
   const [cost, setCost] = useState('');
   const [costCcy, setCostCcy] = useState(state.settings.baseCurrency);
   const [note, setNote] = useState('');
-  const [expires, setExpires] = useState(liveExpiry(m, today));
-  const n = Number(val);
-  const next = mode === 'add' ? current + (n || 0) : n || 0;
-  const tops = (m.topUps ?? []).slice().sort((a, b) => b.date.localeCompare(a.date));
-  const saved = Math.round(next * 100) / 100;
-  // 汇率缺失时 next 是 NaN，不能预览也不能保存（存下去就成了空余额）
+  const [showMore, setShowMore] = useState(false);
+  // Follow the preview until the user explicitly edits or clears the expiry.
+  const [expiryEdit, setExpires] = useState<string | undefined | null>(null);
+  const expires = expiryEdit === null ? liveExpiry(live, today) : expiryEdit;
+  // A draft belongs to the original currency and balance mode.
+  const rawDraft = draftBasis !== currentBasis ? '' : val;
+  if (draftBasis !== currentBasis) {
+    setDraftBasis(currentBasis);
+    setVal('');
+    if (!hasBalance) setMode('set');
+  }
+  const draft = rawDraft.trim();
+  const n = draft ? (points ? fromPoints(Number(draft), points) : Number(draft)) : NaN;
+  const effectiveMode = hasBalance ? mode : 'set';
+  const next = effectiveMode === 'add' ? liveCurrent + (n || 0) : n || 0;
+  const tops = (live.topUps ?? []).slice().sort((a, b) => b.date.localeCompare(a.date));
+  const saved = live.points ? next : Math.round(next * 100) / 100;
+  const expiryOpen = Boolean(expires) || (effectiveMode === 'set' && showMore);
+  const moreOpen = showMore || cost !== '' || note !== '' || date !== today || expiryEdit !== null;
   const balanceNote =
-    val && Number.isFinite(saved)
+    draft && Number.isFinite(saved)
       ? calibrationNote(
-          runwayFor({ ...m, balance: saved, balanceAsOf: today, balanceExpires: expires }, state, today),
-          m,
+          runwayFor({ ...live, balance: saved, balanceAsOf: today, balanceExpires: expires }, state, today),
+          live,
           today,
-          mode === 'set' ? dueTodayOf(m, saved, state, today) : undefined,
+          effectiveMode === 'set' ? dueTodayOf(live, saved, state, today) : undefined,
         )
       : undefined;
   // 实际成本折算：每 1 单位账户币种花了多少（成本币种），对比当天市价
   const rateOf = (tp: TopUp) => (tp.cost != null && tp.amount ? tp.cost / tp.amount : undefined);
-  const market = (tp: TopUp) => toBaseAt(state, 1, m.currency, tp.date, tp.costCurrency ?? state.settings.baseCurrency);
-  const save = () =>
-    run(
+  const market = (tp: TopUp) => toBaseAt(state, 1, live.currency, tp.date, tp.costCurrency ?? state.settings.baseCurrency);
+  const canSave = !!draft && Number.isFinite(n) && (effectiveMode !== 'add' || n > 0) && Number.isFinite(next);
+  const save = () => {
+    if (!canSave) return;
+    return run(
       async () => {
         const top: TopUp | undefined =
-          mode === 'add' && n > 0
+          effectiveMode === 'add'
             ? { date, amount: n, cost: cost === '' ? undefined : Number(cost), costCurrency: cost === '' ? undefined : costCcy, note: note.trim() || undefined }
             : undefined;
-        await saveMethod({ ...m, balance: saved, balanceAsOf: today, balanceExpires: expires, topUps: top ? [...(m.topUps ?? []), top] : m.topUps });
+        await saveMethod(live, { balance: saved, date: today, expires, top, basisState: state });
         onClose();
       },
-      mode === 'add' ? t('wallet.topup.toastAdd') : t('wallet.topup.toastSet'),
+      effectiveMode === 'add' ? t('wallet.topup.toastAdd') : t('wallet.topup.toastSet'),
     );
-  const removeTop = (tp: TopUp) => run(() => saveMethod({ ...m, topUps: (m.topUps ?? []).filter((x) => x !== tp) }), t('wallet.topup.removed'));
+  };
+  const removeTop = (tp: TopUp) =>
+    run(async () => {
+      const latest = getState().methods.find((x) => x.id === m.id);
+      await saveMethod(withoutTopUp(latest, tp), undefined, { base: latest });
+    }, t('wallet.topup.removed'));
   return (
     <Sheet
       narrow
@@ -600,7 +727,7 @@ function TopupSheet({ m, current, today, onClose }: { m: PaymentMethod; current:
           <button className="btn" onClick={onClose}>
             {t('wallet.topup.cancel')}
           </button>
-          <button className="btn primary" disabled={!val || !Number.isFinite(n) || !Number.isFinite(next)} onClick={save}>
+          <button className="btn primary" disabled={!canSave} onClick={save}>
             {t('wallet.topup.save')}
           </button>
         </>
@@ -608,7 +735,7 @@ function TopupSheet({ m, current, today, onClose }: { m: PaymentMethod; current:
     >
       <div className="stack">
         <Seg
-          value={mode}
+          value={effectiveMode}
           onChange={setMode}
           options={[
             ['add', t('wallet.topup.modeAdd')],
@@ -616,49 +743,110 @@ function TopupSheet({ m, current, today, onClose }: { m: PaymentMethod; current:
           ]}
         />
         <Group foot={balanceNote}>
-          <Cell label={mode === 'add' ? t('wallet.topup.amount') : t('wallet.topup.actual')}>
+          <Cell label={effectiveMode === 'add' ? t('wallet.topup.amount') : t('wallet.topup.actual')}>
             <span className="contact-field">
-              <MoneyInput
-                ccy={m.currency}
-                className="num"
-                autoFocus
-                value={val}
-                onChange={(e) => setVal((e.target as HTMLInputElement).value)}
-                placeholder="0.00"
-              />
-              <CurrencyTag code={m.currency} />
+              {points ? (
+                <input
+                  className="num"
+                  aria-label={points.unit}
+                  inputMode="decimal"
+                  autoFocus
+                  value={draft}
+                  onChange={(e) => setVal(e.target.value)}
+                  placeholder="0"
+                />
+              ) : (
+                <MoneyInput
+                  ccy={m.currency}
+                  className="num"
+                  autoFocus
+                  value={draft}
+                  onChange={(e) => setVal((e.target as HTMLInputElement).value)}
+                  placeholder="0.00"
+                />
+              )}
+              {points ? (
+                <span className="muted" style={{ fontWeight: 600, flexShrink: 0 }}>
+                  {points.unit}
+                </span>
+              ) : (
+                <CurrencyTag code={m.currency} />
+              )}
             </span>
           </Cell>
-          <Cell label={t('wallet.topup.estimate')}>{money(current, m.currency)}</Cell>
-          <Cell label={t('wallet.topup.after')}>
-            <b style={{ color: 'var(--label)' }}>{money(next, m.currency)}</b>
-          </Cell>
-          <Cell label={t('wallet.editor.expires')}>
-            <DatePicker value={expires} onChange={setExpires} clearable />
-          </Cell>
+          {hasBalance && (
+            <Cell label={t('wallet.topup.estimate')}>
+              {m.points ? (
+                <>
+                  {formatMethodAmount(current, m)}
+                  <small> / {money(current, m.currency)}</small>
+                </>
+              ) : (
+                money(current, m.currency)
+              )}
+            </Cell>
+          )}
+          {draft !== '' && Number.isFinite(saved) && (
+            <Cell label={t('wallet.topup.after')}>
+              <b style={{ color: 'var(--label)' }}>
+                {formatMethodAmount(saved, m)}
+                {m.points && <small> / {money(saved, m.currency)}</small>}
+              </b>
+            </Cell>
+          )}
+          {expiryOpen ? (
+            <Cell label={t('wallet.editor.expires')}>
+              <DatePicker value={expires} onChange={setExpires} clearable />
+            </Cell>
+          ) : (
+            effectiveMode === 'set' && (
+              <button type="button" className="cell topup-more" aria-expanded={false} onClick={() => setShowMore(true)}>
+                <span className="cell-l">{t('wallet.editor.expires')}</span>
+                <span className="cell-r muted icon-text">
+                  {t('wallet.editor.optional')}
+                  <Icon name="down" />
+                </span>
+              </button>
+            )
+          )}
         </Group>
-        {mode === 'add' && (
-          <Group title={t('wallet.topup.optional')}>
-            <Cell label={t('wallet.topup.date')}>
-              <DatePicker value={date} onChange={(v) => setDate(v ?? today)} />
-            </Cell>
-            <Cell label={t('wallet.topup.cost')}>
-              <span className="contact-field">
-                <MoneyInput
-                  ccy={costCcy}
-                  className="num"
-                  value={cost}
-                  placeholder={t('wallet.topup.costPh')}
-                  onChange={(e) => setCost((e.target as HTMLInputElement).value)}
-                />
-                <CurrencySelect value={costCcy} onChange={setCostCcy} ariaLabel={t('wallet.topup.costCcy')} />
-              </span>
-            </Cell>
-            <Cell label={t('wallet.topup.note')}>
-              <NoteInput value={note} placeholder={t('wallet.topup.notePh')} onValue={setNote} />
-            </Cell>
-          </Group>
-        )}
+        {effectiveMode === 'add' &&
+          (moreOpen ? (
+            <Group title={t('wallet.topup.optional')}>
+              <Cell label={t('wallet.topup.date')}>
+                <DatePicker value={date} onChange={(v) => setDate(v ?? today)} />
+              </Cell>
+              <Cell label={t('wallet.topup.cost')}>
+                <span className="contact-field">
+                  <MoneyInput
+                    ccy={costCcy}
+                    className="num"
+                    value={cost}
+                    placeholder={t('wallet.topup.costPh')}
+                    onChange={(e) => setCost((e.target as HTMLInputElement).value)}
+                  />
+                  <CurrencySelect value={costCcy} onChange={setCostCcy} ariaLabel={t('wallet.topup.costCcy')} />
+                </span>
+              </Cell>
+              <Cell label={t('wallet.topup.note')}>
+                <NoteInput value={note} placeholder={t('wallet.topup.notePh')} onValue={setNote} />
+              </Cell>
+              {!expiryOpen && (
+                <Cell label={t('wallet.editor.expires')}>
+                  <DatePicker value={expires} onChange={setExpires} clearable />
+                </Cell>
+              )}
+            </Group>
+          ) : (
+            <Group>
+              <button type="button" className="cell topup-more" aria-expanded={false} onClick={() => setShowMore(true)}>
+                <span className="cell-l">{t('wallet.topup.optional')}</span>
+                <span className="cell-r muted">
+                  <Icon name="down" />
+                </span>
+              </button>
+            </Group>
+          ))}
         {tops.length > 0 && (
           <Group title={t('wallet.topup.history', { count: tops.length })}>
             {tops.map((tp, i) => {
@@ -668,7 +856,9 @@ function TopupSheet({ m, current, today, onClose }: { m: PaymentMethod; current:
               return (
                 <div key={i} className="cell topup-row">
                   <span className="cell-l">
-                    <span className="green">{flow(tp.amount, m.currency)}</span>
+                    <span className="green">
+                      {m.points ? `${formatMethodAmount(tp.amount, m)} (${flow(tp.amount, m.currency)})` : flow(tp.amount, m.currency)}
+                    </span>
                     <small>
                       {cnDateFull(tp.date)}
                       {copyParts(
@@ -706,7 +896,8 @@ function TopupSheet({ m, current, today, onClose }: { m: PaymentMethod; current:
 
 /** 删除一张仍被引用的卡：引用迁到另一张卡，或清空（与 MCP 删卡同一套处理，见 deleteMethodData） */
 function MethodDeleteSheet({ m, state, onClose, onDeleted }: { m: PaymentMethod; state: AppState; onClose: () => void; onDeleted: () => void }) {
-  const others = state.methods.filter((x) => x.id !== m.id);
+  const bound = state.methods.filter((x) => x.fallbackMethodId === m.id);
+  const others = state.methods.filter((x) => x.id !== m.id && (!bound.length || !x.fallbackMethodId || (bound.length === 1 && x.id === bound[0].id)));
   const refs = methodReferences(state, m.id);
   // 与卡片「关联订阅」同一口径：当前方案用它的；只在历史阶段或单笔扣款里用过的另算
   const all = new Set(refs.flatMap((r) => ('subscription' in r ? [r.subscription] : [])));
@@ -719,6 +910,7 @@ function MethodDeleteSheet({ m, state, onClose, onDeleted }: { m: PaymentMethod;
     subs ? t('wallet.delete.usedBy', { count: subs }) : '',
     past ? t('wallet.delete.usedInHistory', { count: past }) : '',
     isDefault ? t('wallet.delete.isDefault') : '',
+    bound.length ? [t('wallet.chain.bound'), bound.map((x) => x.name).join(', ')].join(' / ') : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -781,8 +973,21 @@ function MethodEditor({ m, state, onClose }: { m: PaymentMethod; state: AppState
   // 打开时决定：编辑期间这张卡在别处被删，保存时报错而不是当新卡建回来
   const [isNew] = useState(() => !state.methods.some((x) => x.id === m.id));
   const [logoBusy, setLogoBusy] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(() => Boolean(m.fee));
+  const [lastRate, setLastRate] = useState(() => (m.points?.rate && m.points.rate > 0 ? m.points.rate : 100));
   const up = (p: Partial<PaymentMethod>) => setF((prev) => ({ ...prev, ...p }));
-  const balanceKind = BALANCE_KINDS.includes(f.kind);
+  const balanceKind = BALANCE_KINDS.includes(f.kind) || Boolean(f.points);
+  const targets = state.methods.filter((x) => x.id !== m.id && !x.fallbackMethodId);
+  const canFallback = targets.length > 0 && !state.methods.some((x) => x.fallbackMethodId === m.id);
+  type EditorKind = MethodKind | 'points';
+  const editorKind: EditorKind = f.points ? 'points' : f.kind;
+  const kindOptions = (Object.keys(KIND_LABEL) as MethodKind[]).flatMap((k) => {
+    const opt = { value: k as EditorKind, label: KIND_LABEL[k] };
+    return k === 'prepaid' ? [opt, { value: 'points' as EditorKind, label: t('wallet.chain.points') }] : [opt];
+  });
+  const pointsScale = f.points ? { unit: f.points.unit.trim() || 'pt', rate: f.points.rate > 0 ? f.points.rate : lastRate } : undefined;
+  const showMoreGroup = moreOpen || Boolean(f.fee || (!balanceKind && f.fallbackMethodId));
+  const patchFee = (p: PaymentMethod['fee']) => up({ fee: { ...f.fee, ...p } });
   const day = today();
   const recalibrated = f.balanceAsOf === day && (f.balance !== m.balance || m.balanceAsOf !== day);
   const balanceFoot =
@@ -822,19 +1027,19 @@ function MethodEditor({ m, state, onClose }: { m: PaymentMethod; state: AppState
           </button>
           <button
             className="btn primary"
-            disabled={!f.name.trim() || logoBusy}
+            disabled={
+              !f.name.trim() ||
+              logoBusy ||
+              !!(f.points && (!f.points.unit.trim() || !(f.points.rate > 0))) ||
+              !!(f.fee && ((f.fee.fixed ?? 0) < 0 || (f.fee.percent ?? 0) < 0 || (f.fee.percent ?? 0) > 100))
+            }
             onClick={() =>
               run(async () => {
                 const edited = { ...f, name: f.name.trim() };
-                await saveMethod(
-                  isNew
-                    ? edited
-                    : mergeEdits(
-                        m,
-                        edited,
-                        getState().methods.find((x) => x.id === m.id),
-                      ),
-                );
+                const latest = getState().methods.find((x) => x.id === m.id);
+                const conflict = !isNew && latest && methodEditConflict(m, edited, latest);
+                const next = isNew || conflict ? edited : mergeEdits(m, edited, latest);
+                await saveMethod(next, undefined, { base: isNew ? null : conflict ? m : latest });
                 onClose();
               }, t('wallet.editor.saved'))
             }
@@ -864,9 +1069,18 @@ function MethodEditor({ m, state, onClose }: { m: PaymentMethod; state: AppState
           </Cell>
           <Cell label={t('wallet.editor.kind')}>
             <Picker
-              value={f.kind}
-              onChange={(k) => up({ kind: k })}
-              options={(Object.keys(KIND_LABEL) as MethodKind[]).map((k) => ({ value: k, label: KIND_LABEL[k] }))}
+              value={editorKind}
+              onChange={(k: EditorKind) => {
+                if (k === 'points') {
+                  const nextKind: MethodKind = POINTS_KINDS.includes(f.kind) ? f.kind : POINTS_KINDS.includes(m.kind) ? m.kind : 'prepaid';
+                  const pts = f.points ?? m.points ?? { unit: 'pt', rate: lastRate };
+                  if (pts.rate > 0) setLastRate(pts.rate);
+                  up({ kind: nextKind, points: pts });
+                } else {
+                  up({ kind: k, points: undefined });
+                }
+              }}
+              options={kindOptions}
               ariaLabel={t('wallet.editor.kind')}
             />
           </Cell>
@@ -896,6 +1110,32 @@ function MethodEditor({ m, state, onClose }: { m: PaymentMethod; state: AppState
           <Cell label={t('wallet.editor.currency')}>
             <CurrencySelect value={f.currency} onChange={(c) => up({ currency: c })} />
           </Cell>
+          {f.points && (
+            <>
+              <Cell label={t('wallet.chain.unit')}>
+                <input maxLength={16} value={f.points.unit} placeholder="pt" onChange={(e) => up({ points: { ...f.points!, unit: val(e) } })} />
+              </Cell>
+              <Cell label={'1 ' + f.currency + ' ='}>
+                <span className="contact-field">
+                  <NumInput
+                    className="num"
+                    value={f.points.rate || undefined}
+                    placeholder="100"
+                    onValue={(rate) => {
+                      const nextRate = rate ?? 0;
+                      const prevRate = f.points!.rate > 0 ? f.points!.rate : lastRate;
+                      const nextBal = nextRate > 0 && prevRate > 0 && f.balance != null ? (f.balance * prevRate) / nextRate : f.balance;
+                      if (nextRate > 0) setLastRate(nextRate);
+                      up({ points: { ...f.points!, rate: nextRate }, ...(nextBal !== f.balance ? { balance: nextBal } : {}) });
+                    }}
+                  />
+                  <span className="muted" style={{ fontWeight: 600, flexShrink: 0 }}>
+                    {f.points.unit.trim() || 'pt'}
+                  </span>
+                </span>
+              </Cell>
+            </>
+          )}
           {CARD_KINDS.includes(f.kind) && (
             <Cell label={t('wallet.editor.network')}>
               <span className="row" style={{ gap: 8, justifyContent: 'flex-end' }}>
@@ -952,13 +1192,37 @@ function MethodEditor({ m, state, onClose }: { m: PaymentMethod; state: AppState
         {balanceKind && (
           <Group title={t('wallet.editor.balanceGroup')} foot={balanceFoot}>
             <Cell label={t('wallet.editor.balance')}>
-              <NumInput
-                className="num"
-                ccy={f.currency}
-                value={f.balance}
-                placeholder={t('wallet.editor.optional')}
-                onValue={(n) => up({ ...editedBalance(m, n, day, pickedAsOf), ...(n == null ? { balanceExpires: undefined } : {}) })}
-              />
+              <span className="contact-field">
+                {pointsScale ? (
+                  <>
+                    <NumInput
+                      className="num"
+                      value={f.balance != null ? Math.round(toPoints(f.balance, pointsScale) * 1e6) / 1e6 : undefined}
+                      placeholder={t('wallet.editor.optional')}
+                      onValue={(n) =>
+                        up({
+                          ...editedBalance(m, n == null ? undefined : fromPoints(n, pointsScale), day, pickedAsOf),
+                          ...(n == null ? { balanceExpires: undefined } : {}),
+                        })
+                      }
+                    />
+                    <span className="muted" style={{ fontWeight: 600, flexShrink: 0 }}>
+                      {pointsScale.unit}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <NumInput
+                      className="num"
+                      ccy={f.currency}
+                      value={f.balance}
+                      placeholder={t('wallet.editor.optional')}
+                      onValue={(n) => up({ ...editedBalance(m, n, day, pickedAsOf), ...(n == null ? { balanceExpires: undefined } : {}) })}
+                    />
+                    <CurrencyTag code={f.currency} />
+                  </>
+                )}
+              </span>
             </Cell>
             <Cell label={t('wallet.editor.asOf')}>
               <DatePicker
@@ -983,6 +1247,66 @@ function MethodEditor({ m, state, onClose }: { m: PaymentMethod; state: AppState
                 ariaLabel={t('wallet.editor.lowAlertAria')}
               />
             </Cell>
+            {canFallback && (
+              <Cell label={t('wallet.chain.fallback')}>
+                <Picker
+                  ariaLabel={t('wallet.chain.fallback')}
+                  value={f.fallbackMethodId ?? ''}
+                  onChange={(id) => up({ fallbackMethodId: id || undefined })}
+                  options={[
+                    { value: '', label: t('wallet.sheet.none') },
+                    ...targets.map((x) => ({ value: x.id, label: x.name, hint: x.last4 ?? x.currency, icon: <MethodMark m={x} size={20} /> })),
+                  ]}
+                />
+              </Cell>
+            )}
+          </Group>
+        )}
+        {showMoreGroup ? (
+          <Group title={t('editor.more.title')}>
+            {!balanceKind && canFallback && Boolean(f.fallbackMethodId) && (
+              <Cell label={t('wallet.chain.fallback')}>
+                <Picker
+                  ariaLabel={t('wallet.chain.fallback')}
+                  value={f.fallbackMethodId ?? ''}
+                  onChange={(id) => up({ fallbackMethodId: id || undefined })}
+                  options={[
+                    { value: '', label: t('wallet.sheet.none') },
+                    ...targets.map((x) => ({ value: x.id, label: x.name, hint: x.last4 ?? x.currency, icon: <MethodMark m={x} size={20} /> })),
+                  ]}
+                />
+              </Cell>
+            )}
+            <Cell label={t('wallet.chain.fee')}>
+              <Toggle checked={!!f.fee} label={t('wallet.chain.fee')} onChange={(v) => up({ fee: v ? {} : undefined })} />
+            </Cell>
+            {f.fee && (
+              <>
+                <Cell label={t('wallet.chain.percent')}>
+                  <span className="contact-field">
+                    <NumInput className="num" value={f.fee.percent} onValue={(percent) => patchFee({ percent })} placeholder="0" />%
+                  </span>
+                </Cell>
+                <Cell label={t('wallet.chain.fixed')}>
+                  <span className="contact-field">
+                    <NumInput className="num" ccy={f.fee.currency ?? f.currency} value={f.fee.fixed} onValue={(fixed) => patchFee({ fixed })} placeholder="0" />
+                    <CurrencySelect value={f.fee.currency ?? f.currency} onChange={(currency) => patchFee({ currency })} />
+                  </span>
+                </Cell>
+                <Cell label={t('wallet.chain.foreign')}>
+                  <Toggle checked={!!f.fee.foreignOnly} label={t('wallet.chain.foreign')} onChange={(foreignOnly) => patchFee({ foreignOnly })} />
+                </Cell>
+              </>
+            )}
+          </Group>
+        ) : (
+          <Group>
+            <button type="button" className="cell topup-more" aria-expanded={false} onClick={() => setMoreOpen(true)}>
+              <span className="cell-l">{t('editor.more.title')}</span>
+              <span className="cell-r muted">
+                <Icon name="down" />
+              </span>
+            </button>
           </Group>
         )}
         <Group title={t('wallet.editor.notes')}>

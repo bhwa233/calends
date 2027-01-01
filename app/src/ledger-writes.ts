@@ -1,4 +1,6 @@
-import type { AppState, PaymentMethod, Person, Settings, Subscription } from '../../shared/types.ts';
+import { balanceAnchorHash, balanceBasisHash, canonicalJson, contentHash } from '../../shared/sync-check.ts';
+import { uid } from '../../shared/billing.ts';
+import type { TopUp, AppState, PaymentMethod, Person, Settings, Subscription } from '../../shared/types.ts';
 import { mergePeople, syncPerson } from '../../shared/people.ts';
 import { resyncShares } from '../../shared/carpool.ts';
 import { deleteMethodData, deleteSubscriptionSettings } from '../../shared/ledger-edit.ts';
@@ -6,6 +8,28 @@ import { renameInSubs, type Category } from '../../shared/categories.ts';
 import { t } from '../../shared/i18n.ts';
 import { orphanFiles } from '../../shared/files.ts';
 import { writePref } from './prefs.ts';
+
+export function withoutTopUp(latest: PaymentMethod | undefined, tp: TopUp) {
+  if (!latest) throw new Error(t('ui.error.deletedElsewhere'));
+  const nextTops = [...(latest.topUps ?? [])];
+  let index = nextTops.indexOf(tp);
+  if (index < 0) index = nextTops.findIndex((x) => canonicalJson(x) === canonicalJson(tp));
+  if (index < 0) throw new Error(t('mcp.error.staleRecord'));
+  nextTops.splice(index, 1);
+  return { ...latest, topUps: nextTops };
+}
+
+export function methodEditConflict(m: PaymentMethod, edited: PaymentMethod, latest: PaymentMethod) {
+  const keys = new Set([...Object.keys(m), ...Object.keys(edited)] as (keyof PaymentMethod)[]);
+  for (const k of keys) {
+    const original = canonicalJson(m[k]);
+    const draft = canonicalJson(edited[k]);
+    if (original === draft) continue;
+    const current = canonicalJson(latest[k]);
+    if (original !== current && draft !== current) return true;
+  }
+  return false;
+}
 
 export function createLedgerWrites(
   core: Pick<typeof import('./store.ts'), 'api' | 'getState' | 'syncFx' | 'write' | 'patchState' | 'replaceSyncedState' | 'isLedger' | 'upsertById'>,
@@ -135,14 +159,43 @@ export function createLedgerWrites(
     // 全部重写，避免本地数据过期时出现重复的序号；部分失败时整体回滚并强制同步，以服务端为准
     return write(
       (s) => ({ ...s, methods: next }),
-      () => Promise.all(next.map((m) => api(`/api/methods/${m.id}`, { method: 'PUT', body: JSON.stringify(m) }))),
+      () => Promise.all(next.map((m) => api(`/api/methods/${m.id}`, { method: 'PATCH', body: JSON.stringify({ order: m.order }) }))),
     );
   }
 
-  function saveMethod(m: PaymentMethod) {
+  type BalanceEdit = { balance: number; date: string; expires?: string; top?: TopUp; basisState?: AppState };
+  function balanceCommand(m: PaymentMethod, edit: BalanceEdit, path: string, args: Record<string, unknown>) {
+    const state = edit.basisState ?? getState();
+    const commandId = crypto.randomUUID?.() ?? uid() + uid();
+    const local = {
+      ...m,
+      balance: edit.balance,
+      balanceAsOf: edit.date,
+      balanceExpires: edit.expires,
+      ...(edit.top ? { topUps: [...(m.topUps ?? []), edit.top] } : {}),
+    };
+    return write(
+      (s) => ({ ...s, methods: upsertById(s.methods, local) }),
+      async () => {
+        const expect = { anchorHash: await balanceAnchorHash(m), basisHash: await balanceBasisHash(state, m.id, edit.date) };
+        const body = { at: { date: edit.date }, args: { ...args, commandId, currency: m.currency, balanceExpires: edit.expires ?? null }, expect };
+        return api<PaymentMethod>('/api/methods/' + m.id + '/' + path, { method: 'POST', body: JSON.stringify(body) });
+      },
+      (s, saved) => (saved?.id === m.id && s.methods.find((x) => x.id === m.id) === local ? { ...s, methods: upsertById(s.methods, saved) } : s),
+    );
+  }
+  const topUpMethod = (m: PaymentMethod, edit: BalanceEdit) =>
+    balanceCommand(m, edit, 'top-up', { mode: m.balance == null ? 'initialize' : 'credit', topUp: edit.top });
+  const calibrateMethod = (m: PaymentMethod, edit: BalanceEdit) => balanceCommand(m, edit, 'calibrate', { balance: edit.balance, balanceAsOf: edit.date });
+  function saveMethod(m: PaymentMethod, edit?: BalanceEdit, opts?: { base?: PaymentMethod | null }) {
+    if (edit) return edit.top ? topUpMethod(m, edit) : calibrateMethod(m, edit);
+    const prev = opts && 'base' in opts ? opts.base : getState().methods.find((x) => x.id === m.id);
     return write(
       (s) => ({ ...s, methods: upsertById(s.methods, m) }),
-      () => api<PaymentMethod>(`/api/methods/${m.id}`, { method: 'PUT', body: JSON.stringify(m) }),
+      async () => {
+        const ifMatch = prev ? await contentHash(prev) : '-';
+        return api<PaymentMethod>(`/api/methods/${m.id}`, { method: 'PUT', headers: { 'if-match': JSON.stringify(ifMatch) }, body: JSON.stringify(m) });
+      },
       (s, saved) => (saved?.id === m.id && s.methods.find((x) => x.id === m.id) === m ? { ...s, methods: upsertById(s.methods, saved) } : s),
     );
   }
@@ -152,14 +205,23 @@ export function createLedgerWrites(
    * into 为另一张卡的 id 时迁过去，null 清空引用；有引用时必须二选一，否则服务端拒绝。
    */
   async function deleteMethod(id: string, into?: string | null) {
+    let migrated: PaymentMethod[] = [];
     const query = into ? `?into=${encodeURIComponent(into)}` : into === null ? '?clear=1' : '';
     await write(
       (s) => {
         const d = deleteMethodData(s, id, into);
-        return withSubs({ ...s, methods: s.methods.filter((x) => x.id !== id), settings: d.settings }, d.subscriptions);
+        migrated = d.methods;
+        return withSubs(
+          { ...s, methods: s.methods.filter((x) => x.id !== id).map((m) => d.methods.find((x) => x.id === m.id) ?? m), settings: d.settings },
+          d.subscriptions,
+        );
       },
-      () => api<{ subscriptions: Subscription[] }>(`/api/methods/${id}${query}`, { method: 'DELETE' }),
-      (s, r) => withSubs(s, r.subscriptions),
+      () => api<{ subscriptions: Subscription[]; methods: PaymentMethod[] }>(`/api/methods/${id}${query}`, { method: 'DELETE' }),
+      (s, r) =>
+        withSubs(
+          { ...s, methods: s.methods.map((m) => (migrated.includes(m) || m.fallbackMethodId === id ? (r.methods?.find((x) => x.id === m.id) ?? m) : m)) },
+          r.subscriptions,
+        ),
     );
   }
 
@@ -245,6 +307,8 @@ export function createLedgerWrites(
     deleteSub,
     reorderMethods,
     saveMethod,
+    topUpMethod,
+    calibrateMethod,
     deleteMethod,
     savePerson,
     deletePerson,

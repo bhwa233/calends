@@ -2,13 +2,13 @@ import { copyParts } from '../components/copy.tsx';
 import type { ReactNode } from 'react';
 import { Fragment } from 'react';
 import { Clock, CircleX, Check, CircleAlert, Eye, Loader2, Pencil, ReceiptText } from '../components/ui-icons.tsx';
-import { addDays, currentPhase, cycleLabel, collectCurrencyOf, todayIn } from '../../../shared/billing.ts';
+import { addDays, currentPhase, cycleLabel, collectCurrencyOf, pointsMethodOf, todayIn } from '../../../shared/billing.ts';
 import { FILE_EXT } from '../../../shared/files.ts';
-import { flow, billLabel, cnDate, money, numericDate } from '../../../shared/format.ts';
+import { flow, formatMethodAmount, billLabel, cnDate, money, numericDate } from '../../../shared/format.ts';
 import { intlLocale, t } from '../../../shared/i18n.ts';
-import type { AppState, Perk, Subscription } from '../../../shared/types.ts';
+import type { AppState, PaymentMethod, Perk, Subscription } from '../../../shared/types.ts';
 import { FileThumb } from '../components/FileSheet.tsx';
-import { PayBadge, PerkIcon, SubIcon } from '../components/marks.tsx';
+import { MethodMark, PayBadge, PerkIcon, SubIcon } from '../components/marks.tsx';
 import { sizeLabel } from '../files.ts';
 import { catColor } from '../derive.ts';
 import { StepRows, type ProposalStep } from '../plugins/ProposalSheet.tsx';
@@ -315,10 +315,30 @@ export function summaryRows(
         add(t('assistant.f.from'), day(a.rule_from) ?? t('assistant.card.today'));
       }
       break;
-    case 'change_price':
-      add(t('assistant.f.newPrice'), a.amount != null ? money(Number(a.amount), proposalCurrency(a, state, resolvedSubCcy, preview)) : undefined);
+    case 'change_price': {
+      const targetSub =
+        (preview?.after as Partial<Subscription> | undefined) ?? state.subscriptions.find((s) => s.id === a.subscription || s.name === a.subscription);
+      const ptsM = targetSub
+        ? pointsMethodOf(
+            state.methods,
+            currentPhase(targetSub as Subscription, typeof a.from === 'string' ? a.from : todayIn(state.settings.timezone)).methodId,
+            proposalCurrency(a, state, resolvedSubCcy, preview),
+          )
+        : undefined;
+      const amtCcy = proposalCurrency(a, state, resolvedSubCcy, preview);
+      add(
+        t('assistant.f.newPrice'),
+        a.points_amount != null
+          ? `${a.points_amount} ${ptsM?.points.unit ?? 'pt'}`
+          : a.amount != null
+            ? ptsM
+              ? `${formatMethodAmount(Number(a.amount), ptsM)} (${money(Number(a.amount), amtCcy)})`
+              : money(Number(a.amount), amtCcy)
+            : undefined,
+      );
       add(t('assistant.f.from'), day(a.from) ?? t('assistant.card.today'));
       break;
+    }
     case 'set_status':
       add(t('assistant.f.action'), t(`assistant.v.${String(a.action)}`));
       add(t('assistant.f.date'), a.at === null ? t('assistant.v.dateUnknown') : day(a.at));
@@ -485,6 +505,93 @@ export function summaryRows(
     case 'delete_subscription':
       add(t('assistant.f.effect'), t('assistant.v.deleteAll'));
       break;
+    case 'update_payment_method': {
+      const act = String(a.action ?? 'update');
+      const set = (a.set && typeof a.set === 'object' ? a.set : {}) as Record<string, unknown>;
+      const prevM = (preview?.before as PaymentMethod | null | undefined) ?? method(a.method);
+      const afterM = (preview?.after as PaymentMethod | null | undefined) ?? prevM;
+      const ccy = String(set.currency ?? afterM?.currency ?? prevM?.currency ?? state.settings.baseCurrency)
+        .trim()
+        .toUpperCase();
+      if (act === 'delete') {
+        add(t('assistant.f.effect'), t('common.delete'));
+        const migrateRef = preview?.migrate_to ?? a.migrate_to;
+        if (migrateRef != null && migrateRef !== '') add(t('wallet.delete.moveTo'), method(migrateRef)?.name ?? value(migrateRef));
+        break;
+      }
+      const nextName = a.name ?? set.name;
+      if (nextName !== undefined) add(t('wallet.editor.name'), value(nextName));
+      if (set.kind !== undefined) add(t('wallet.editor.kind'), t(`core.methodKind.${String(set.kind)}`));
+      if (set.currency !== undefined) add(t('wallet.editor.currency'), ccy);
+      if ('region' in a || 'region' in set) {
+        const reg = 'region' in a ? a.region : set.region;
+        add(t('wallet.editor.region'), reg == null || reg === '' ? clear : String(reg).trim().toUpperCase());
+      }
+      if ('last4' in set) add(t('wallet.editor.last4'), set.last4 == null || set.last4 === '' ? clear : `•••• ${String(set.last4)}`);
+      if ('network' in set) add(t('wallet.editor.network'), value(set.network));
+      if ('cashback' in set) add(t('wallet.editor.cashback'), set.cashback == null ? clear : `${String(set.cashback)}%`);
+      if ('fallback_method' in a || 'fallbackMethodId' in set) {
+        const fb = 'fallback_method' in a ? a.fallback_method : set.fallbackMethodId;
+        add(t('wallet.chain.fallback'), fb == null || fb === '' ? clear : (method(fb)?.name ?? String(fb)));
+      }
+      if ('fee' in set) {
+        const fee = set.fee as { percent?: number; fixed?: number; currency?: string; foreignOnly?: boolean } | null;
+        if (!fee || (!fee.percent && !fee.fixed)) {
+          add(t('wallet.chain.fee'), clear);
+        } else {
+          const feeCcy = String(fee.currency ?? ccy)
+            .trim()
+            .toUpperCase();
+          const parts = [fee.percent ? `${fee.percent}%` : '', fee.fixed ? money(Number(fee.fixed), feeCcy) : ''].filter(Boolean).join(' + ');
+          add(t('wallet.chain.fee'), fee.foreignOnly ? `${parts} (${t('wallet.chain.foreign')})` : parts);
+        }
+      }
+      if ('points' in set) {
+        const pts = set.points as { unit?: string; rate?: number } | null;
+        add(t('wallet.chain.points'), !pts ? clear : `1 ${ccy} = ${pts.rate} ${pts.unit}`);
+      }
+      const hasBal = 'points_balance' in a || a.balance !== undefined || 'balance' in set;
+      if (hasBal) {
+        const explicitClear = a.points_balance === null || a.balance === null || ('balance' in set && set.balance === null);
+        const bal = afterM?.balance ?? (typeof a.balance === 'number' ? a.balance : typeof set.balance === 'number' ? set.balance : undefined);
+        if (explicitClear || bal == null) add(t('wallet.card.balance'), clear);
+        else add(t('wallet.card.balance'), afterM?.points ? `${formatMethodAmount(bal, afterM)} (${money(bal, ccy)})` : money(bal, ccy));
+      }
+      if ('balanceAsOf' in set) add(t('wallet.editor.asOf'), set.balanceAsOf == null ? clear : day(set.balanceAsOf));
+      if ('balanceExpires' in set) add(t('wallet.editor.expires'), set.balanceExpires == null ? clear : day(set.balanceExpires));
+      const topAct = String(a.top_up_action ?? 'add');
+      if (topAct === 'delete') {
+        add(t('assistant.f.effect'), `${t('wallet.topup.removeAria')} #${Number(a.top_up_index ?? 0) + 1}`);
+      } else if (a.top_up && typeof a.top_up === 'object') {
+        const rawTop = a.top_up as Record<string, unknown>;
+        const tops = afterM?.topUps ?? [];
+        const savedTop = topAct === 'update' ? tops[Number(a.top_up_index ?? 0)] : tops.at(-1);
+        const topAmt = savedTop?.amount ?? (typeof rawTop.amount === 'number' ? rawTop.amount : undefined);
+        if (topAmt != null) {
+          add(
+            t('wallet.topup.modeAdd'),
+            <span className="green">{afterM?.points ? `${formatMethodAmount(topAmt, afterM)} (${flow(topAmt, ccy)})` : flow(topAmt, ccy)}</span>,
+          );
+        }
+        const topDate = savedTop?.date ?? rawTop.date;
+        if (topDate) add(t('wallet.topup.date'), day(topDate));
+        const topCost = savedTop?.cost ?? rawTop.cost;
+        const topCostCcy = String(savedTop?.costCurrency ?? rawTop.cost_currency ?? rawTop.costCurrency ?? state.settings.baseCurrency)
+          .trim()
+          .toUpperCase();
+        if (topCost != null) add(t('wallet.topup.cost'), money(Number(topCost), topCostCcy));
+        if ('note' in rawTop) add(t('wallet.topup.note'), value(rawTop.note));
+        if (topAct === 'add' && !hasBal && afterM?.balance != null) {
+          add(
+            t('wallet.topup.after'),
+            afterM.points ? `${formatMethodAmount(afterM.balance, afterM)} (${money(afterM.balance, ccy)})` : money(afterM.balance, ccy),
+          );
+        }
+      }
+      if ('url' in set) add(t('wallet.editor.url'), value(set.url));
+      if ('notes' in set) add(t('wallet.editor.notes'), value(set.notes));
+      break;
+    }
     case 'update_file': {
       // 预览里带着改前改后两行：标题按网页规则生成（已关联按订阅与那一项，未关联用原始文件名）
       type Row = { title: string; name: string; subscription: { id: string } | null };
@@ -503,6 +610,10 @@ export function summaryRows(
         const p = (a.plan && typeof a.plan === 'object' ? a.plan : {}) as Record<string, unknown>;
         const ccy = String(r.currency ?? p.currency ?? resolvedSubCcy ?? state.settings.baseCurrency).toUpperCase();
         const price = r.price ?? p.price;
+        const ptsPrice = r.points_price ?? p.points_price;
+        const mRef = 'method' in r ? r.method : 'method' in p ? p.method : undefined;
+        const afterPh = (preview?.after as Partial<Subscription> | undefined)?.phases?.at(-1) ?? (preview?.after as Partial<Subscription> | undefined);
+        const ptsM = pointsMethodOf(state.methods, method(mRef)?.id ?? afterPh?.methodId, ccy);
         const cyc = (r.cycle ?? p.cycle) as { unit: Subscription['cycle']['unit']; every?: number } | undefined;
         const settled = r.settled as { amount?: number; currency?: string } | undefined;
         const previewSub = preview?.subscription as { manual_due?: { date?: string } | null; next_charge?: string | null } | undefined;
@@ -510,12 +621,21 @@ export function summaryRows(
         if (r.anchor === 'due' || r.anchor === 'payDate') {
           add(t('detail.renew.anchor'), t(r.anchor === 'payDate' ? 'detail.renew.anchorPayDate' : 'detail.renew.anchorDue'));
         }
-        if (price != null) add(t('editor.field.amount'), money(Number(price), ccy));
+        if (ptsPrice != null) {
+          add(
+            t('editor.field.amount'),
+            afterPh?.price != null && ptsM
+              ? `${formatMethodAmount(afterPh.price, ptsM)} (${money(afterPh.price, ccy)})`
+              : `${ptsPrice} ${ptsM?.points.unit ?? 'pt'}`,
+          );
+        } else if (price != null) {
+          add(t('editor.field.amount'), ptsM ? `${formatMethodAmount(Number(price), ptsM)} (${money(Number(price), ccy)})` : money(Number(price), ccy));
+        }
         if (cyc?.unit) add(t('editor.field.cycle'), cycleLabel({ unit: cyc.unit, every: Number(cyc.every ?? 1) }));
         if (r.periods != null) add(t('detail.renew.periods'), t('detail.renew.periodUnit', { count: Number(r.periods) }));
-        if (r.paid_amount != null) add(t('detail.renew.paidAmount'), money(Number(r.paid_amount), ccy));
+        if (r.points_paid_amount != null) add(t('detail.renew.paidAmount'), `${r.points_paid_amount} ${ptsM?.points.unit ?? 'pt'}`);
+        else if (r.paid_amount != null) add(t('detail.renew.paidAmount'), money(Number(r.paid_amount), ccy));
         if (settled?.amount != null && settled.currency) add(t('proxy.table.charged'), money(Number(settled.amount), String(settled.currency).toUpperCase()));
-        const mRef = 'method' in r ? r.method : 'method' in p ? p.method : undefined;
         if (mRef !== undefined) add(t('editor.field.method'), mRef === null ? t('common.clear') : (method(mRef)?.name ?? String(mRef)));
         const reg = 'region' in r ? r.region : 'region' in p ? p.region : undefined;
         if (reg !== undefined) add(t('detail.field.region'), reg === null ? t('common.clear') : String(reg).toUpperCase());
@@ -529,6 +649,13 @@ export function summaryRows(
         break;
       }
       const set = (a.set && typeof a.set === 'object' ? a.set : a.plan && typeof a.plan === 'object' ? a.plan : a) as Record<string, unknown>;
+      const planPtsM = pointsMethodOf(
+        state.methods,
+        method(set.method)?.id ??
+          (preview?.after as Partial<Subscription> | undefined)?.phases?.find((x) => x.start === a.at)?.methodId ??
+          (preview?.after as Partial<Subscription> | undefined)?.methodId,
+        String(set.currency ?? resolvedSubCcy ?? state.settings.baseCurrency).toUpperCase(),
+      );
       for (const [k, v] of Object.entries(set)) {
         if (['subscription', 'id', 'force', 'dry_run', 'set', 'plan', 'renew'].includes(k)) continue;
         const label =
@@ -536,32 +663,36 @@ export function summaryRows(
             ? t('editor.field.renewal')
             : k === 'perks'
               ? t('detail.perk.titleShort')
-              : t(`assistant.f.${k}`) === `assistant.f.${k}`
-                ? k
-                : t(`assistant.f.${k}`);
+              : k === 'points_price'
+                ? t('editor.field.amount')
+                : t(`assistant.f.${k}`) === `assistant.f.${k}`
+                  ? k
+                  : t(`assistant.f.${k}`);
         const val =
-          k === 'renewal'
-            ? t(v === 'manual' ? 'editor.renewal.manual' : 'editor.renewal.auto')
-            : k === 'perks'
-              ? v === null || (Array.isArray(v) && v.length === 0)
-                ? t('common.clear')
-                : Array.isArray(v)
-                  ? (() => {
-                      const items = resolvePreviewPerks(v, preview);
-                      return items.length ? <PerkPreviewList items={items} /> : t('common.clear');
-                    })()
-                  : String(v)
-              : k === 'bundle'
-                ? bundleLabel(v)
-                : k === 'method'
-                  ? (method(v)?.name ?? String(v))
-                  : isDateField(k)
-                    ? day(v)
-                    : Array.isArray(v)
-                      ? v.join('、')
-                      : typeof v === 'object'
-                        ? JSON.stringify(v)
-                        : String(v);
+          k === 'points_price'
+            ? `${v} ${planPtsM?.points.unit ?? 'pt'}`
+            : k === 'renewal'
+              ? t(v === 'manual' ? 'editor.renewal.manual' : 'editor.renewal.auto')
+              : k === 'perks'
+                ? v === null || (Array.isArray(v) && v.length === 0)
+                  ? t('common.clear')
+                  : Array.isArray(v)
+                    ? (() => {
+                        const items = resolvePreviewPerks(v, preview);
+                        return items.length ? <PerkPreviewList items={items} /> : t('common.clear');
+                      })()
+                    : String(v)
+                : k === 'bundle'
+                  ? bundleLabel(v)
+                  : k === 'method'
+                    ? (method(v)?.name ?? String(v))
+                    : isDateField(k)
+                      ? day(v)
+                      : Array.isArray(v)
+                        ? v.join('、')
+                        : typeof v === 'object'
+                          ? JSON.stringify(v)
+                          : String(v);
         add(label, val);
       }
       add(t('assistant.f.from'), day(a.at));
@@ -669,6 +800,14 @@ export function Proposal(props: {
           }>;
         })
       : undefined;
+  const targetMethod =
+    part.tool === 'update_payment_method'
+      ? ((part.preview.after as PaymentMethod | null | undefined) ??
+        (part.preview.before as PaymentMethod | null | undefined) ??
+        state.methods.find((m) => m.id === a.method || m.name === a.method))
+      : undefined;
+  const resolvedMethodName = state.methods.find((m) => m.id === a.method || m.name === a.method)?.name ?? targetMethod?.name ?? a.method;
+  const resolvedPersonName = state.people?.find((p) => p.id === a.person || p.name === a.person)?.name ?? a.person;
   const name = batch
     ? t('wallet.card.subs', { count: batch.count ?? 0 })
     : String(
@@ -676,8 +815,8 @@ export function Proposal(props: {
           a.name ??
           sub?.name ??
           (a.set as { name?: string } | undefined)?.name ??
-          a.method ??
-          a.person ??
+          resolvedMethodName ??
+          resolvedPersonName ??
           a.category ??
           t(`mcp.tool.${part.tool}`),
       );
@@ -786,7 +925,7 @@ export function Proposal(props: {
           : []),
         ...(a.region ? [[t('detail.field.region'), String(a.region).toUpperCase()] as [string, ReactNode]] : []),
         ...(a.status === 'trial' && a.trial_end ? [[t('detail.field.trialEnd'), proposalDay(a.trial_end)] as [string, ReactNode]] : []),
-        ...(!freeBundle || method ? [[t('detail.field.method'), <PayBadge key="m" m={method} />] as [string, ReactNode]] : []),
+        ...(!freeBundle || method ? [[t('detail.field.method'), <PayBadge key="m" m={method} methods={state.methods} />] as [string, ReactNode]] : []),
         ...(history.length
           ? [
               [
@@ -822,6 +961,8 @@ export function Proposal(props: {
           >
             <FileThumb f={fileMeta} />
           </button>
+        ) : targetMethod ? (
+          <MethodMark m={targetMethod} size={44} />
         ) : (
           // 插件操作不是某一条订阅：不拿字母图标冒充
           !byPlugin && !batch && <SubIcon sub={icon} size={44} />
@@ -832,7 +973,13 @@ export function Proposal(props: {
             <span>{copyParts(`${FILE_EXT[fileMeta.mime].toUpperCase()}\n${sizeLabel(fileMeta.size)}`)}</span>
           ) : create && cyc ? (
             <span>
-              {freeBundle ? t('list.badge.included') : draft.amount != null && draft.currency ? money(draft.amount, draft.currency) : '—'}{' '}
+              {freeBundle
+                ? t('list.badge.included')
+                : a.points_price != null && method?.points
+                  ? `${a.points_price} ${method.points.unit}${draft.amount != null && draft.currency ? ` (${money(draft.amount, draft.currency)})` : ''}`
+                  : draft.amount != null && draft.currency
+                    ? money(draft.amount, draft.currency)
+                    : '—'}{' '}
               {cycleLabel({ unit: cyc.unit, every: Number(cyc.every ?? 1) })}
               {copyParts(a.category ? `\n${String(a.category)}` : '')}
             </span>
@@ -877,7 +1024,8 @@ export function Proposal(props: {
       ))}
       {part.preview.created_category && <div className="as-card-next">{t('mcp.label.createCategory', { name: part.preview.created_category.name })}</div>}
       {part.preview.created_person && <div className="as-card-next">{t('mcp.label.createPerson', { name: part.preview.created_person.name })}</div>}
-      {batch?.items?.some((item) => item.affects_history) && (
+      {(batch?.items?.some((item) => item.affects_history) ||
+        (part.tool === 'update_subscription' && !!(part.preview as { affects_history?: boolean }).affects_history)) && (
         <div className="as-card-next as-method-history">
           <Clock size={14} aria-hidden="true" /> {t('mcp.label.methodHistory')}
         </div>

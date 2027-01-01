@@ -1,4 +1,17 @@
 {
+  "chain": {
+    "fallback": "備用付款方式",
+    "fee": "手續費",
+    "percent": "費率",
+    "fixed": "固定費用",
+    "foreign": "僅限外幣",
+    "points": "積分點數",
+    "unit": "單位",
+    "bound": "關聯帳戶",
+    "indirect": "間接訂閱",
+    "switch": "{date} 起改由 {name} 付款，切換前餘額 {amount}",
+    "estimate": "預估扣款"
+  },
   "title": "錢包",
   "sub": "{count} 種付款方式",
   "subDrag": "{count} 種付款方式\n拖曳卡片調整順序",
@@ -10,7 +23,13 @@
   "unassigned": "待補付款方式\n{count}",
   "runway": {
     "drain": "每月約扣 {amount}",
-    "scale": { "today": "今天", "m3": "3 個月", "m6": "半年", "m9": "9 個月", "y1": "1 年" },
+    "scale": {
+      "today": "今天",
+      "m3": "3 個月",
+      "m6": "半年",
+      "m9": "9 個月",
+      "y1": "1 年"
+    },
     "noSubs": "沒有關聯的計費訂閱。",
     "shortNow": "餘額不足以支付 {date}（{rel}）{name} 的 {amount}。要撐滿一年需再儲值 {topup}。",
     "shortLater": "還能扣 {periods}，會在 {date}（{rel}）的 {name} 之前用完。要撐滿一年需再儲值 {topup}。",

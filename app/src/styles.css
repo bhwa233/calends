@@ -8,7 +8,7 @@
 :root {
   --font: 'MiSans Latin', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
   --font-num: 'MiSans Latin', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', sans-serif;
-  --mono: 'Geist Mono', ui-monospace, 'SF Mono', Menlo, monospace;
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
   --side-w: 260px;
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-t: env(safe-area-inset-top, 0px);
@@ -60,8 +60,8 @@ a {
   text-decoration: none;
 }
 .i {
-  width: 18px;
-  height: 18px;
+  width: var(--ico-s, 18px);
+  height: var(--ico-s, 18px);
   flex-shrink: 0;
 }
 .muted {
@@ -1384,6 +1384,48 @@ div.cell:not(:has(input, textarea, select, button, .toggle, .seg, .stepper, .ico
   align-items: flex-end;
   gap: 10px;
   font-size: clamp(11px, 4.2cqw, 12.5px);
+}
+.paycard .pc-open,
+.pc-fallback {
+  border: 0;
+  padding: 0;
+}
+.paycard .pc-open {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  cursor: inherit;
+}
+.pc-open:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -4px;
+}
+.pc-fallback {
+  cursor: pointer;
+  position: relative;
+  z-index: 2;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.pc-foot > :first-child:has(.pc-points) {
+  min-width: 0;
+  max-width: 62%;
+}
+.pc-points {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 .pc-foot .o {
   opacity: 0.85;
@@ -5385,7 +5427,7 @@ button.h-price-row:focus-visible {
   min-height: 56px;
   margin: 22px 0 0;
   color: var(--label);
-  overflow: visible;
+  overflow: hidden;
 }
 .stmt-spark path:first-child {
   opacity: 0.5;
@@ -5659,6 +5701,11 @@ button.h-price-row:focus-visible {
   height: 64%;
   object-fit: contain;
 }
+.mmark > .i {
+  max-width: 70%;
+  max-height: 70%;
+  color: var(--white-a12);
+}
 .mmark b {
   font-size: var(--fs-1);
   font-weight: 700;
@@ -5896,7 +5943,7 @@ button.h-price-row:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.mp-btn .i {
+.mp-btn > .i {
   width: 14px;
   height: 14px;
   color: var(--label-3);
@@ -5930,7 +5977,8 @@ button.h-price-row:focus-visible {
 .mp-opt.sel {
   background: var(--fill-2);
 }
-.mp-opt .i {
+/* 只管行尾的勾；账户标志里的图标由 .mmark 居中和着色 */
+.mp-opt > .i {
   width: 16px;
   height: 16px;
   margin-left: auto;
@@ -6518,6 +6566,18 @@ button.h-price-row:focus-visible {
   min-width: 0;
   width: 100%;
 }
+.topup-more {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  color: var(--label-2);
+}
+.topup-more:hover {
+  background: var(--fill-2);
+}
 .contact-field input {
   flex: 1;
   min-width: 0;
@@ -6740,7 +6800,7 @@ a.car-toggle {
 .facet.has-icon {
   padding-left: 7px;
 }
-.facet .i {
+.facet > .i {
   width: 13px;
   height: 13px;
   stroke-width: 2;
@@ -6764,7 +6824,7 @@ a.car-toggle {
 .facet.on::before {
   background: var(--ink);
 }
-.facet.on .i,
+.facet.on > .i,
 .facet.on .n {
   color: inherit;
   opacity: 0.7;
@@ -8266,7 +8326,7 @@ button.ld-row:hover:not(:disabled):not(.ld-th) {
   place-items: center;
   flex-shrink: 0;
 }
-.pk-ico .i {
+.pk-ico > .i {
   width: 16px;
   height: 16px;
   color: var(--label-2);

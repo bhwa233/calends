@@ -26,7 +26,9 @@ import {
   nextCharge,
   overdueBills,
   phaseSubs,
+  pointsMethodOf,
   priceAt,
+  roundPointsInput,
   stopSummary,
   upcomingPhase,
   type Charge,
@@ -229,6 +231,8 @@ export function row(st: AppState, s: Subscription, today: string, out?: string) 
   const parallel = view.phases?.length ? activePhases(view, today).filter((v) => v.start !== cur.start) : [];
   const bundleParent = cur.bundle?.parentId ? bundleSource(s, st.subscriptions, today)?.parent : undefined;
   const linkedChildren = childrenOf(s.id, st.subscriptions, today);
+  const curPrice = next && (!cur.end || next < cur.end) ? priceAt(view, next) : cur.price;
+  const curPts = pointsMethodOf(st.methods, cur.methodId, cur.currency);
   return {
     id: s.id,
     name: s.name,
@@ -250,7 +254,8 @@ export function row(st: AppState, s: Subscription, today: string, out?: string) 
     tags: s.tags,
     status: effectiveStatus(view, today),
     kind: kindOf(s),
-    price: money(st, next && (!cur.end || next < cur.end) ? priceAt(view, next) : cur.price, cur.currency, undefined, out),
+    price: money(st, curPrice, cur.currency, undefined, out),
+    ...(curPts ? { points_price: { amount: roundPointsInput(curPrice, curPts.points), unit: curPts.points.unit } } : {}),
     cycle: cycleLabel(displayCycle(cur, today)),
     monthly: { ...money(st, monthly, cur.currency, undefined, out), ...partialOut(monthlyPriceTotal(st, view, today, out ?? st.settings.baseCurrency)) },
     my_share_factor: round(myShareFactor(cur, today)),
@@ -266,6 +271,11 @@ export function row(st: AppState, s: Subscription, today: string, out?: string) 
     last_charge: lastCharge(view, today) ?? null,
     method: st.methods.find((m) => m.id === cur.methodId)?.name ?? null,
     method_id: cur.methodId ?? null,
+    ...(() => {
+      const m = st.methods.find((x) => x.id === cur.methodId);
+      const fb = m?.fallbackMethodId ? st.methods.find((x) => x.id === m.fallbackMethodId) : undefined;
+      return fb ? { fallback_method: fb.name, fallback_method_id: fb.id } : {};
+    })(),
     needs_payment_method: missing.length > 0,
     ...(missing.length
       ? {
@@ -331,12 +341,13 @@ export function row(st: AppState, s: Subscription, today: string, out?: string) 
 export function chargeRow(st: AppState, c: Charge, out?: string) {
   const sub = st.subscriptions.find((x) => x.id === c.sub.id) ?? c.sub;
   const v = chargeBaseOrNaN(st, c, out ?? st.settings.baseCurrency);
+  const factor = myShareFactor(c.sub, c.date);
   return {
     date: c.date,
     subscription_id: c.sub.id,
     name: sub.name,
     amount: { amount: round(c.amount), currency: c.currency, converted: fin(v), convertedCurrency: out ?? st.settings.baseCurrency },
-    my_amount: fin(v * myShareFactor(c.sub, c.date)),
+    my_amount: factor === 0 ? 0 : fin(v * factor),
     ...(Number.isFinite(v) ? {} : { fx_missing: true }),
     projected: c.projected,
     // 账单与缴费分开记：这期账单实际哪天缴的；没缴清的部分标 due / overdue

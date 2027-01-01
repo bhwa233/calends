@@ -1,8 +1,11 @@
+import { liftMethodCascade } from '../../shared/ledger-kernel.ts';
+import { SERVER_CAPABILITIES } from '../../shared/sync-check.ts';
 import { validateAvatar, personSummary } from '../../shared/avatar.ts';
 // Non-secret ledger editing, shared by external MCP and the confirmed in-app assistant.
 import type { AppState, PaymentMethod, Person, Proxy, TopUp } from '../../shared/types.ts';
 import { PERSON_COLORS } from '../../shared/types.ts';
-import { uid, runwayFor } from '../../shared/billing.ts';
+import { creditedBalance } from '../method-commands.ts';
+import { fromPoints, toPoints, uid, validDay } from '../../shared/billing.ts';
 import { t } from '../../shared/i18n.ts';
 import { objectSchema as obj, textSchema as text, drySchema as dry, nullable } from '../../shared/tool-schema.ts';
 import {
@@ -16,6 +19,7 @@ import {
   editRecord,
   excludedAccess,
   personEdit,
+  POINTS_KINDS,
   safeSettings,
   settingsEdit,
   validateCurrency,
@@ -23,12 +27,12 @@ import {
 } from '../../shared/ledger-edit.ts';
 import { PERSON_COLOR_PATTERN, personColor, personLink } from '../../shared/people.ts';
 import { installedForAi } from '../plugins/discovery.ts';
-import { state, findSub, findPerson, methodRef, commit, writeLedger, type Tool, type ToolCtx } from './tool-kit.ts';
+import { state, findSub, findPerson, methodRef, commit, writeLedger, type LedgerWrite, type Tool, type ToolCtx } from './tool-kit.ts';
 
 const action = (values: string[]) => ({ type: 'string', enum: values });
 const body = (value: unknown) => (value ?? {}) as Record<string, unknown>;
 /** 账本工具的写入：交给 mcp-tools 的唯一写入出口 writeLedger */
-const save = (ctx: ToolCtx, st: AppState, patch: Partial<AppState>, deletes: string[], preview: object, dryRun: unknown) =>
+const save = (ctx: ToolCtx, st: AppState, patch: LedgerWrite, deletes: string[], preview: object, dryRun: unknown) =>
   writeLedger(ctx, st, { ...patch, deletedMethods: deletes }, preview, dryRun);
 
 export const paymentMethodTool: Tool = {
@@ -36,20 +40,34 @@ export const paymentMethodTool: Tool = {
   write: true,
   destructive: true,
   description:
-    'Create (action=create), update (default), or delete (action=delete) a payment method/wallet. set uses PaymentMethod fields: name, kind, currency, balance/balanceAsOf, balanceExpires (day the whole balance expires; later balance is forfeited; null clears), logo, notes, card details, order, etc. Create requires name/kind/currency in set. Delete blocks ALL subscription/phase/default-method references unless migrate_to names an existing target; returns references and lost top-up history. top_up appends and recalibrates current balance; top_up_action=update|delete with zero-based top_up_index edits stored history only, preserving the calibrated balance unless balance/set.balance is explicitly supplied. Read stored records and indices with list_payment_methods. Currency edits relabel the wallet, never convert historical amounts. Preview first.',
+    'Create (action=create), update (default), or delete (action=delete) a payment method/wallet. set uses PaymentMethod fields: name, kind, currency, balance/balanceAsOf, balanceExpires (day the whole balance expires; later balance is forfeited; null clears), logo, notes, card details, order, etc. Create requires name/kind/currency in set. Use fallback_method (id or name, null or empty to clear) or set.fallbackMethodId (also accepts id or name) for one fallback hop. set.fee predicts percent and fixed charges in fee.currency (default wallet currency), optionally foreignOnly. set.points ({unit, rate}, units per wallet currency) is allowed only for prepaid or giftcard wallets. A points wallet holds one single balance denominated in points (not separate points and fiat balances); currency plus points.rate is purely the fiat valuation ratio. Stored fields use fiat; prefer points_balance and top_up.points for points wallets (converted deterministically via points.rate, mutually exclusive with balance / set.balance / top_up.amount). Delete blocks ALL channel/subscription/phase/default-method references unless migrate_to names an existing target; returns references and lost top-up history. top_up appends and recalibrates current balance; top_up_action=update|delete with zero-based top_up_index edits stored history only, preserving the calibrated balance unless balance/set.balance/points_balance is explicitly supplied. Read stored records and indices with list_payment_methods. Currency edits relabel the wallet, never convert historical amounts. Preview first.',
   inputSchema: obj({
     action: action(['create', 'update', 'delete']),
     id: { ...text, description: 'Stable new id when confirming a create draft.' },
     method: text,
     migrate_to: text,
+    fallback_method: nullable(text),
     set: METHOD_FIELDS,
     balance: { type: 'number' },
+    points_balance: nullable({
+      type: 'number',
+      description:
+        'Calibrate the single balance of a prepaid or giftcard points wallet directly in set.points units (converted to stored fiat via points.rate). Mutually exclusive with balance and set.balance; null clears balance.',
+    }),
     name: text,
     region: text,
     top_up: {
       ...TOP_UP_FIELDS,
-      properties: { ...TOP_UP_FIELDS.properties, cost_currency: nullable(text) },
-      description: 'Append: amount required, date defaults to today. Update: only supplied fields change.',
+      properties: {
+        ...TOP_UP_FIELDS.properties,
+        points: {
+          type: 'number',
+          minimum: 0,
+          description: 'Top-up amount in points units for a points wallet (converted to stored fiat via points.rate). Mutually exclusive with top_up.amount.',
+        },
+        cost_currency: nullable(text),
+      },
+      description: 'Append: amount or points required, date defaults to today. Update: only supplied fields change.',
     },
     top_up_action: action(['add', 'update', 'delete']),
     top_up_index: { type: 'integer', minimum: 0 },
@@ -66,10 +84,12 @@ export const paymentMethodTool: Tool = {
     if (act === 'delete') {
       const into = a.migrate_to ? methodRef(st, a.migrate_to) : undefined;
       const result = deleteMethodData(st, id, into);
+      const subscriptions = liftMethodCascade(st, id, result.subscriptions, { view: 'ledger.v1', capabilities: SERVER_CAPABILITIES });
+      if (!subscriptions) throw new Error('lossy_write');
       return save(
         ctx,
         st,
-        { settings: result.settings, subscriptions: result.subscriptions, methods: [] },
+        { settings: result.settings, subscriptions, methods: result.methods },
         [id],
         { before: old, after: null, references: result.references, removed_top_ups: old?.topUps ?? [], migrate_to: into ?? null },
         a.dry_run,
@@ -78,16 +98,48 @@ export const paymentMethodTool: Tool = {
     const set = body(a.set);
     if (creating && (!set.name || !set.kind || !set.currency)) throw new Error(t('mcp.error.invalidInput', { field: 'set.name/kind/currency' }));
     let next = applyFields(old ?? { id }, set) as PaymentMethod;
+    if ('fallback_method' in a) {
+      if ('fallbackMethodId' in set) throw new Error(t('mcp.error.invalidInput', { field: 'fallback_method' }));
+      if (a.fallback_method == null || a.fallback_method === '') delete next.fallbackMethodId;
+      else next.fallbackMethodId = methodRef(st, a.fallback_method);
+    } else if ('fallbackMethodId' in set) {
+      if (set.fallbackMethodId == null || set.fallbackMethodId === '') delete next.fallbackMethodId;
+      else next.fallbackMethodId = methodRef(st, set.fallbackMethodId);
+    }
     if (typeof a.name === 'string') next.name = a.name;
     if (typeof a.region === 'string') next.region = a.region || undefined;
-    if (a.balance !== undefined) next.balance = Number(a.balance);
-    if (a.balance !== undefined || 'balance' in set)
-      next.balanceAsOf = next.balance == null ? undefined : typeof set.balanceAsOf === 'string' ? set.balanceAsOf : today;
-    if (next.balance == null) delete next.balanceExpires;
     validateMethod(st, next);
+    if (next.points && !old?.points && !POINTS_KINDS.includes(next.kind)) throw new Error(t('mcp.error.invalidInput', { field: 'set.points' }));
+    const hasPointsBalance = 'points_balance' in a;
+    if (hasPointsBalance && (a.balance !== undefined || 'balance' in set)) throw new Error(t('mcp.error.invalidInput', { field: 'points_balance' }));
+    const explicitBalance = !creating && (a.balance !== undefined || 'balance' in set || hasPointsBalance);
+    if (hasPointsBalance) {
+      if (a.points_balance === null) {
+        delete next.balance;
+        delete next.balanceAsOf;
+      } else {
+        if (!next.points || typeof a.points_balance !== 'number' || !Number.isFinite(a.points_balance))
+          throw new Error(t('mcp.error.invalidInput', { field: 'points_balance' }));
+        next.balance = fromPoints(a.points_balance, next.points);
+        next.balanceAsOf = typeof set.balanceAsOf === 'string' ? set.balanceAsOf : today;
+      }
+    } else {
+      if (a.balance !== undefined) next.balance = Number(a.balance);
+      if (a.balance !== undefined || 'balance' in set)
+        next.balanceAsOf = next.balance == null ? undefined : typeof set.balanceAsOf === 'string' ? set.balanceAsOf : today;
+    }
+    if (next.balance == null) delete next.balanceExpires;
     const topAction = a.top_up_action ?? 'add';
+    const autoCredit = topAction === 'add' && !!a.top_up && a.balance === undefined && !('balance' in set) && !hasPointsBalance && old?.balance != null;
     if (a.top_up || topAction !== 'add') {
       const raw = { ...body(a.top_up) };
+      if ('points' in raw) {
+        if ('amount' in raw) throw new Error(t('mcp.error.invalidInput', { field: 'top_up.points' }));
+        if (!next.points || typeof raw.points !== 'number' || !Number.isFinite(raw.points) || raw.points <= 0)
+          throw new Error(t('mcp.error.invalidInput', { field: 'top_up.points' }));
+        raw.amount = fromPoints(raw.points, next.points);
+        delete raw.points;
+      }
       if ('cost_currency' in raw) {
         if ('costCurrency' in raw && raw.costCurrency !== raw.cost_currency) throw new Error(t('mcp.error.invalidInput', { field: 'top_up.cost_currency' }));
         raw.costCurrency = raw.cost_currency;
@@ -99,28 +151,39 @@ export const paymentMethodTool: Tool = {
         const replacement = topAction === 'delete' ? undefined : (applyFields(tops[index] ?? {}, raw) as TopUp);
         next.topUps = editRecord(tops, index, replacement, a.expected_top_up as TopUp | undefined);
       } else {
-        if (typeof raw.amount !== 'number') throw new Error(t('mcp.error.invalidInput', { field: 'top_up.amount' }));
+        if (typeof raw.amount !== 'number' || !Number.isFinite(raw.amount) || raw.amount <= 0)
+          throw new Error(t('mcp.error.invalidInput', { field: 'top_up.amount' }));
         const top = applyFields({ date: today }, raw) as TopUp;
         next.topUps = [...tops, top];
-        if (a.balance === undefined && !('balance' in set) && old?.balance != null) {
+        if (autoCredit) {
+          if (next.currency !== old!.currency) throw new Error(t('mcp.error.invalidInput', { field: 'set.currency' }));
+          if (!validDay(top.date) || top.date > today || (old.balanceAsOf && old.balanceAsOf > today))
+            throw new Error(t('mcp.error.invalidInput', { field: 'top_up.date' }));
           // A missing FX estimate must never silently become the saved balance.
-          const current = runwayFor(old, st, today)?.current ?? old.balance;
+          const current = creditedBalance(old, st, today, top.amount);
           if (!Number.isFinite(current)) throw new Error(t('mcp.error.invalidInput', { field: 'current_balance' }));
-          next.balance = Math.round((current + top.amount) * 100) / 100;
+          next.balance = current;
           next.balanceAsOf = today;
         }
       }
       for (const top of next.topUps ?? []) if (top.costCurrency) validateCurrency(st, top.costCurrency);
     }
-    if (!creating && JSON.stringify(old) === JSON.stringify(next)) throw new Error(t('mcp.error.noFields'));
+    if (!creating && !explicitBalance && JSON.stringify(old) === JSON.stringify(next)) throw new Error(t('mcp.error.noFields'));
     return save(
       ctx,
       st,
-      { methods: [next] },
+      { methods: [next], creditedMethods: autoCredit ? [id] : [], calibratedMethods: explicitBalance ? [id] : [] },
       [],
       {
         before: old ?? null,
-        method: { ...next, balance_as_of: next.balanceAsOf ?? null, balance_expires: next.balanceExpires ?? null, top_ups: next.topUps?.length ?? 0 },
+        method: {
+          ...next,
+          fallback_method: next.fallbackMethodId ? (st.methods.find((x) => x.id === next.fallbackMethodId)?.name ?? next.fallbackMethodId) : null,
+          points_balance: next.points && next.balance != null ? Math.round(toPoints(next.balance, next.points) * 100) / 100 : null,
+          balance_as_of: next.balanceAsOf ?? null,
+          balance_expires: next.balanceExpires ?? null,
+          top_ups: next.topUps?.length ?? 0,
+        },
         after: next,
         ...(creating ? { created: { id } } : {}),
       },

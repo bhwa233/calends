@@ -4,7 +4,11 @@ import { readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { test } from 'node:test';
 import { DEFAULT_SETTINGS, type AppState, type Subscription } from './types.ts';
-import { FALLBACK_FX } from './billing.ts';
+import { formatMethodAmount } from './format.ts';
+import { FALLBACK_FX, runwayFor, liveExpiry, toPoints, fromPoints } from './billing.ts';
+import { transformSync } from 'oxc-transform-react';
+import { extractUiFunction } from '../scripts/ui-test-source.ts';
+import * as React from 'react';
 
 registerHooks({
   resolve(specifier, ctx, next) {
@@ -13,7 +17,7 @@ registerHooks({
     return next(specifier, ctx);
   },
 });
-const { createLedgerWrites } = await import('../app/src/ledger-writes.ts');
+const { createLedgerWrites, withoutTopUp, methodEditConflict } = await import('../app/src/ledger-writes.ts');
 
 const SUB = (extra: Partial<Subscription> = {}): Subscription =>
   ({ id: 's1', name: 'Fictional Svc', price: 10, currency: 'USD', cycle: { unit: 'month' }, start: '2026-01-05', status: 'active', ...extra }) as Subscription;
@@ -21,16 +25,17 @@ const SUB = (extra: Partial<Subscription> = {}): Subscription =>
 /** 模拟 store：乐观写本地，请求成功后按 apply 换上服务器结果；api 记下每次请求 */
 function harness(initial: Subscription[]) {
   let state: AppState = { subscriptions: initial, methods: [], settings: { ...DEFAULT_SETTINGS }, fx: FALLBACK_FX };
-  const sent: Array<{ path: string; ifMatch?: string; body: Record<string, unknown> }> = [];
+  const sent: Array<{ path: string; method?: string; ifMatch?: string; body: Record<string, unknown> }> = [];
   let stamp = 0;
   const gates: Array<() => void> = [];
   let hold = false;
   const api = async (path: string, init: RequestInit) => {
     const body = (init.body ? JSON.parse(String(init.body)) : {}) as Record<string, unknown>;
     const h = init.headers as Record<string, string> | undefined;
-    sent.push({ path, ifMatch: h?.['if-match'] ? JSON.parse(h['if-match']) : undefined, body });
+    sent.push({ path, method: init.method, ifMatch: h?.['if-match'] ? JSON.parse(h['if-match']) : undefined, body });
     if (hold) await new Promise<void>((r) => gates.push(r));
     if (path.startsWith('/api/subscriptions/')) return { ...body, updatedAt: `S${++stamp}` };
+    if (path.startsWith('/api/methods/') && init.method === 'PUT') return body;
     return { ...state.settings, ...body };
   };
   const write = async (local: (s: AppState) => AppState, req: () => Promise<unknown>, apply?: (s: AppState, r: unknown) => AppState) => {
@@ -145,7 +150,7 @@ test('R3 收口 P1：编辑器无冲突（别处改备注、本地改价格）�
   assert.equal(h2.sent[0].ifMatch, 'V2');
 });
 
-test('R3 收口 P1 端到端：编辑器调用链 mergeEditorSave → saveSub → 真实 Worker；同字段冲突 409 且同步备注保留，无冲突 200', async () => {
+async function workerApi() {
   const hook = registerHooks({
     load(url, ctx, next) {
       if (url.endsWith('.json')) return { format: 'module', source: `export default ${readFileSync(new URL(url), 'utf8')}`, shortCircuit: true };
@@ -167,6 +172,11 @@ test('R3 收口 P1 端到端：编辑器调用链 mergeEditorSave → saveSub �
     if (!r.ok) throw Object.assign(new Error(body.error), { status: r.status });
     return body;
   };
+  return fetchJson;
+}
+
+test('R3 收口 P1 端到端：编辑器调用链 mergeEditorSave → saveSub → 真实 Worker；同字段冲突 409 且同步备注保留，无冲突 200', async () => {
+  const fetchJson = await workerApi();
   const base = SUB({ cycle: { unit: 'month', every: 1 }, notes: 'base' });
   const opened = (await fetchJson('/api/subscriptions/s1', { method: 'PUT', body: JSON.stringify(base) })) as Subscription;
   // 别处（同步）改了备注，版本前进（隔开几毫秒，保证时间戳不同）
@@ -196,4 +206,317 @@ test('R3 收口 P1 端到端：编辑器调用链 mergeEditorSave → saveSub �
   const now = await stored();
   assert.equal(now.notes, 'from sync');
   assert.equal(now.price, 12);
+});
+
+test('wallet sheet sends frozen command expectations and keeps ordinary method edits on PUT', async () => {
+  const h = harness([]);
+  const wallet = { id: 'a', name: 'Fictional wallet', kind: 'prepaid', currency: 'USD', balance: 10, balanceAsOf: '2026-02-01' } as const;
+  h.state = { ...h.state, methods: [wallet] };
+  const before = h.state;
+  const date = '2026-02-03';
+  const top = { date, amount: 9 };
+  const { balanceAnchorHash, balanceBasisHash } = await import('./sync-check.ts');
+  await h.w.saveMethod(wallet, { balance: 19, date, top });
+  assert.equal(h.sent[0].path, '/api/methods/a/top-up');
+  const first = h.sent[0].body;
+  assert.deepEqual(first.expect, { anchorHash: await balanceAnchorHash(wallet), basisHash: await balanceBasisHash(before, 'a', date) });
+  assert.equal(first.args.mode, 'credit');
+  assert.deepEqual(first.args.topUp, top);
+  assert.equal(first.args.balance, undefined);
+  assert.equal(h.state.methods[0].balance, 19);
+  await h.w.saveMethod(h.state.methods[0], { date, balance: 12 });
+  assert.equal(h.sent[1].path, '/api/methods/a/calibrate');
+  assert.notEqual(h.sent[1].body.args.commandId, first.args.commandId);
+  const { contentHash } = await import('./sync-check.ts');
+  const tag = await contentHash(h.state.methods[0]);
+  await h.w.saveMethod({ ...h.state.methods[0], name: 'New' });
+  assert.equal(h.sent[2].ifMatch, tag);
+  assert.equal(h.sent[2].method, 'PUT');
+  assert.equal(h.sent[2].path, '/api/methods/a');
+  await h.w.saveMethod({ ...wallet, id: 'b' });
+  assert.equal(h.sent[3].ifMatch, '-');
+  await h.w.reorderMethods(['b', 'a']);
+  assert.deepEqual(
+    h.sent.slice(4).map(({ method, path, body }) => [method, path, body]),
+    [
+      ['PATCH', '/api/methods/b', { order: 0 }],
+      ['PATCH', '/api/methods/a', { order: 1 }],
+    ],
+  );
+});
+
+// Invoke the actual sheet handlers, retaining the same hook state when a new snapshot arrives.
+function walletSheet(h: ReturnType<typeof harness>, m: AppState['methods'][number], today: string) {
+  const source = extractUiFunction(new URL('../app/src/views/Wallet.tsx', import.meta.url), 'TopupSheet');
+  const { code } = transformSync('Wallet.tsx', source, { lang: 'tsx', jsx: { runtime: 'classic' }, reactCompiler: false });
+  const values: unknown[] = [];
+  let cursor = 0;
+  const deps = {
+    React,
+    getState: () => h.state,
+    useStore: () => ({ state: h.state }),
+    saveMethod: h.w.saveMethod,
+    withoutTopUp,
+    runwayFor,
+    liveExpiry,
+    formatMethodAmount,
+    toPoints,
+    fromPoints,
+    run: (fn: () => Promise<void>) => fn(),
+    t: String,
+    money: String,
+    flow: String,
+    cnDateFull: String,
+    copyParts: String,
+    toBaseAt: () => 1,
+    calibrationNote: () => undefined,
+    dueTodayOf: () => undefined,
+    useState(initial: unknown) {
+      const i = cursor++;
+      if (!(i in values)) values[i] = initial;
+      return [
+        values[i],
+        (value: unknown) => {
+          values[i] = value;
+        },
+      ];
+    },
+    ...Object.fromEntries(
+      'Sheet Seg Group Cell MoneyInput CurrencyTag DatePicker CurrencySelect NoteInput IconButton Icon'.split(' ').map((name) => [name, name]),
+    ),
+  };
+  const render = new Function(...Object.keys(deps), code + ';return TopupSheet;')(...Object.values(deps));
+  return () => {
+    cursor = 0;
+    const sheet = render({ m, today, current: m.balance, onClose() {} });
+    const nodes: React.ReactElement[] = [];
+    function walk(node: React.ReactNode) {
+      if (!React.isValidElement(node)) return;
+      nodes.push(node);
+      React.Children.forEach(node.props.children, walk);
+    }
+    walk(sheet);
+    walk(sheet.props.foot);
+    return nodes;
+  };
+}
+
+for (const scenario of ['clear', 'missing FX', 'clear negative', 'restore']) {
+  test('live wallet draft after ' + scenario, async () => {
+    const m = { id: 'w', name: 'Wallet', kind: 'prepaid', currency: 'USD', balance: 100, balanceAsOf: '2026-01-01' } as const;
+    const empty = { ...m, balance: undefined, balanceAsOf: undefined };
+    const h = harness([]);
+    h.state = { ...h.state, methods: [m] };
+    const render = walletSheet(h, m, '2026-01-06');
+    const mode = (nodes: React.ReactElement[]) => nodes.find((node) => node.type === 'Seg')!.props.value;
+    const amount = (nodes: React.ReactElement[]) => nodes.find((node) => node.props.autoFocus)!.props;
+    assert.equal(mode(render()), 'add');
+    if (scenario === 'restore') {
+      h.state = { ...h.state, methods: [empty] };
+      assert.equal(mode(render()), 'set');
+    }
+    const value = scenario === 'clear negative' ? '-1' : '20';
+    amount(render()).onChange({ target: { value } });
+    assert.equal(amount(render()).value, value);
+    const missing = scenario === 'missing FX';
+    h.state = missing
+      ? { ...h.state, subscriptions: [SUB({ currency: 'ZZZ', methodId: m.id, cycle: { unit: 'month', every: 1 } })] }
+      : { ...h.state, methods: [scenario === 'restore' ? m : empty] };
+    // Check the first render as well as the state kept for the following render.
+    for (const nodes of [render(), render()]) {
+      assert.equal(mode(nodes), missing ? 'add' : 'set');
+      assert.equal(amount(nodes).value, missing ? value : '');
+      const save = nodes.find((node) => node.props.children === 'wallet.topup.save')!;
+      assert.equal(save.props.disabled, true);
+      await save.props.onClick();
+      assert.deepEqual(h.sent, []);
+    }
+  });
+}
+
+for (const mode of ['add', 'set']) {
+  test('live wallet currency change clears the ' + mode + ' draft before save', async () => {
+    const m = { id: 'w', name: 'Wallet', kind: 'prepaid', currency: 'USD', balance: 100, balanceAsOf: '2026-01-01' } as const;
+    const h = harness([]);
+    h.state = { ...h.state, methods: [m] };
+    const render = walletSheet(h, m, '2026-01-06');
+    render()
+      .find((node) => node.type === 'Seg')!
+      .props.onChange(mode);
+    render()
+      .find((node) => node.props.autoFocus)!
+      .props.onChange({ target: { value: '20' } });
+    const save = (nodes: React.ReactElement[]) => nodes.find((node) => node.props.children === 'wallet.topup.save')!.props;
+    assert.equal(save(render()).disabled, false);
+    h.state = { ...h.state, methods: [{ ...m, currency: 'EUR' }] };
+    for (const nodes of [render(), render()]) {
+      const amount = nodes.find((node) => node.props.autoFocus)!.props;
+      assert.equal(amount.ccy, 'EUR');
+      assert.equal(amount.value, '');
+      assert.equal(nodes.find((node) => node.type === 'Seg')!.props.value, mode);
+      assert.equal(save(nodes).disabled, true);
+      await save(nodes).onClick();
+      assert.deepEqual(h.sent, []);
+    }
+  });
+}
+
+test('wallet calibration blocks whitespace and saves an explicit zero through the Worker', async () => {
+  const api = await workerApi();
+  const m = { id: 'w', name: 'Wallet', kind: 'prepaid', currency: 'USD', balance: 100, balanceAsOf: '2026-01-01' } as const;
+  await api('/api/methods/w', { method: 'PUT', body: JSON.stringify(m) });
+  const h = harness([]);
+  h.state = await api('/api/state');
+  const render = walletSheet(h, m, '2026-01-06');
+  render()
+    .find((node) => node.type === 'Seg')!
+    .props.onChange('set');
+  for (const value of ['   ', '0']) {
+    render()
+      .find((node) => node.props.autoFocus)!
+      .props.onChange({ target: { value } });
+    const save = render().find((node) => node.props.children === 'wallet.topup.save')!.props;
+    assert.equal(save.disabled, value !== '0');
+    await save.onClick();
+    if (value !== '0') assert.deepEqual(h.sent, []);
+  }
+  assert.equal(h.sent.length, 1);
+  const [{ path, method, body }] = h.sent;
+  assert.equal(path, '/api/methods/w/calibrate');
+  await api(path, { method, body: JSON.stringify(body) });
+  assert.equal((await api('/api/state')).methods.find((x: { id: string }) => x.id === 'w').balance, 0);
+});
+
+test('an open top-up sheet switches to calibration after a remote balance clear', async () => {
+  const m = { id: 'w', name: 'Wallet', kind: 'prepaid', currency: 'USD', balance: 100, balanceAsOf: '2026-01-01' } as const;
+  for (const value of ['20', '0']) {
+    const h = harness([]);
+    h.state = { ...h.state, methods: [m] };
+    const render = walletSheet(h, m, '2026-01-06');
+    const input = () => render().find((node) => node.props.autoFocus)!;
+    assert.equal(render().find((node) => node.type === 'Seg')!.props.value, 'add');
+    h.state = { ...h.state, methods: [{ ...m, balance: undefined, balanceAsOf: undefined }] };
+    input().props.onChange({ target: { value } });
+    const nodes = render();
+    assert.equal(nodes.find((node) => node.type === 'Seg')!.props.value, 'set');
+    const save = nodes.find((node) => node.props.children === 'wallet.topup.save')!;
+    assert.equal(save.props.disabled, false);
+    await save.props.onClick();
+    assert.equal(h.sent[0].path, '/api/methods/w/calibrate');
+    assert.equal(h.sent[0].body.args.balance, Number(value));
+    assert.equal(h.state.methods[0].balance, Number(value));
+    assert.equal(h.state.methods[0].topUps, undefined);
+  }
+});
+
+test('nonpositive top-ups cannot submit a calibration even if the handler is called directly', async () => {
+  const h = harness([]);
+  const m = { id: 'w', name: 'Wallet', kind: 'prepaid', currency: 'USD', balance: 100, balanceAsOf: '2026-01-01' } as const;
+  h.state = { ...h.state, methods: [m] };
+  const render = walletSheet(h, m, '2026-01-06');
+  for (const value of ['0', '-1']) {
+    render()
+      .find((node) => node.props.autoFocus)!
+      .props.onChange({ target: { value } });
+    const save = render().find((node) => node.props.children === 'wallet.topup.save')!;
+    assert.equal(save.props.disabled, true);
+    await save.props.onClick();
+    assert.deepEqual(h.sent, []);
+  }
+});
+
+test('wallet command binds both hashes to the preview even after a sync refresh', async () => {
+  const { balanceAnchorHash, balanceBasisHash, contentHash } = await import('./sync-check.ts');
+  const date = '2026-01-06';
+  const m = { id: 'a', kind: 'prepaid', name: 'Original', currency: 'USD', balance: 100, balanceAsOf: '2026-01-01' } as const;
+  const h = harness([SUB({ methodId: m.id, cycle: { unit: 'month', every: 1 } })]);
+  const opening = { ...m, balance: 80 };
+  h.state = { ...h.state, methods: [opening] };
+  const render = walletSheet(h, opening, date);
+  render()
+    .find((node) => node.props.autoFocus)!
+    .props.onChange({ target: { value: '20' } });
+  const preview = { ...m, balanceExpires: '2026-05-05' };
+  const basisState = { ...h.state, methods: [preview] };
+  h.state = basisState;
+  const nodes = render();
+  assert.equal(nodes.find((node) => node.props.label === 'wallet.topup.estimate')!.props.children, '90');
+  const latest = { ...m, name: 'Other device', balance: 50 };
+  h.state = { ...basisState, methods: [latest], subscriptions: [] };
+  assert.notEqual(await balanceBasisHash(basisState, m.id, date), await balanceBasisHash(h.state, m.id, date));
+  await nodes.find((node) => node.props.children === 'wallet.topup.save')!.props.onClick();
+  assert.equal(h.state.methods[0].balance, 110);
+  assert.equal(h.sent[0].body.args.balanceExpires, preview.balanceExpires);
+  assert.deepEqual(h.sent[0].body.expect, { anchorHash: await balanceAnchorHash(preview), basisHash: await balanceBasisHash(basisState, m.id, date) });
+  h.state = { ...h.state, methods: [latest] };
+  assert.equal(methodEditConflict(m, { ...m, name: 'Local' }, latest), true);
+  assert.equal(methodEditConflict(m, { ...m, name: latest.name }, latest), false);
+  assert.equal(methodEditConflict(m, { ...m, notes: 'Added' }, latest), false);
+  await h.w.saveMethod({ ...m, name: 'Local' }, undefined, { base: m });
+  assert.equal(h.sent[1].ifMatch, await contentHash(m));
+  await h.w.saveMethod(m, undefined, { base: null });
+  assert.equal(h.sent[2].ifMatch, '-');
+});
+
+test('two removals from one open sheet preserve concurrent changes and consume one occurrence at a time', async () => {
+  const { contentHash } = await import('./sync-check.ts');
+  const h = harness([]);
+  const [a, b, c] = [1, 2, 3].map((amount) => ({ date: '2026-01-01', amount }));
+  const m = { id: 'w', kind: 'prepaid', currency: 'USD', name: 'Renamed', balance: 80, topUps: structuredClone([a, b, c]) } as const;
+  const opening = { ...m, name: 'Opened', topUps: [a, b] };
+  h.state = { ...h.state, methods: [opening] };
+  const remove = walletSheet(h, opening, a.date)().filter((node) => node.props['aria-label'] === 'wallet.topup.removeAria');
+  assert.equal(remove.length, 2);
+  h.state = { ...h.state, methods: [m] };
+  for (const button of remove) {
+    const latest = h.state.methods[0];
+    await button.props.onClick();
+    assert.equal(h.sent.at(-1)!.ifMatch, await contentHash(latest));
+  }
+  assert.deepEqual(h.state.methods[0], { ...m, topUps: [c] });
+  assert.throws(() => withoutTopUp(h.state.methods[0], a));
+  assert.throws(() => withoutTopUp(undefined, b));
+  assert.deepEqual(withoutTopUp({ ...m, topUps: [a, a] }, a).topUps, [a]);
+});
+
+test('points input round-trips through wallet controls and Worker in fiat, stale ratios discard drafts', async () => {
+  const api = await workerApi();
+  const m = { id: 'pt', kind: 'prepaid', name: 'Wallet', currency: 'USD', points: { unit: 'pt', rate: 100 }, balance: 10, balanceAsOf: '2026-01-01' } as const;
+  await api('/api/methods/pt', { method: 'PUT', body: JSON.stringify(m) });
+  for (const mode of ['add', 'set']) {
+    const h = harness([]);
+    h.state = await api('/api/state');
+    const render = walletSheet(h, m, '2026-01-06');
+    const field = () => render().find((x) => x.props.autoFocus)!.props;
+    const seg = () => {
+      const segs = render().filter((x) => x.type === 'Seg');
+      assert.equal(segs.length, 1);
+      return segs[0].props;
+    };
+    assert.equal(
+      render().find((x) => x.props['data-unit']),
+      undefined,
+    );
+    seg().onChange(mode);
+    field().onChange({ target: { value: '5000' } });
+    if (mode === 'add') {
+      render()
+        .find((x) => x.props.className === 'cell topup-more')!
+        .props.onClick();
+      render()
+        .find((x) => x.type === 'MoneyInput')!
+        .props.onChange({ target: { value: '45' } });
+    }
+    await render()
+      .find((x) => x.props.children === 'wallet.topup.save')!
+      .props.onClick();
+    const [{ path, method, body }] = h.sent;
+    await api(path, { method, body: JSON.stringify(body) });
+    const saved = (await api('/api/state')).methods.find((x) => x.id === m.id);
+    assert.equal(saved.balance, mode === 'add' ? 60 : 50);
+    assert.equal(saved.topUps[0].amount, 50);
+    assert.equal(saved.topUps[0].cost, 45);
+    h.state = { ...h.state, methods: [{ ...m, points: { ...m.points, rate: 20 } }] };
+    assert.equal(field().value, '');
+  }
 });
